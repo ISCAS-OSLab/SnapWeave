@@ -1,0 +1,268 @@
+--- a/include/linux/pagemap.h
++++ b/include/linux/pagemap.h
+@@ -1343,11 +1343,16 @@
+  *	  May be NULL if invoked internally by the filesystem.
+  * @mapping: Readahead this filesystem object.
+  * @ra: File readahead state.  May be NULL.
+- */
++ * @bounds: Optional request-local materialization interval. NULL normally.
++ */
++struct filemap_readahead_bounds;
++
+ struct readahead_control {
+ 	struct file *file;
+ 	struct address_space *mapping;
+ 	struct file_ra_state *ra;
++	/* Optional request-local bounds; valid until ->readahead returns. */
++	const struct filemap_readahead_bounds *bounds;
+ /* private: use the readahead_* accessors instead */
+ 	pgoff_t _index;
+ 	unsigned int _nr_pages;
+--- /dev/null
++++ b/include/linux/lineage_readahead.h
+@@ -0,0 +1,20 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _LINUX_LINEAGE_READAHEAD_H
++#define _LINUX_LINEAGE_READAHEAD_H
++
++#include <linux/mm_types.h>
++
++/* Immutable source-file page interval [start, end), scoped to this fault.
++ * Normal filemap_fault() passes NULL and retains its original behaviour.
++ * Bounds must contain the demand page and align to the mapping's minimum
++ * folio size. This restricts speculative population, not existing folios.
++ */
++struct filemap_readahead_bounds {
++	pgoff_t start;
++	pgoff_t end;
++};
++
++vm_fault_t filemap_fault_bounded(struct vm_fault *vmf,
++		const struct filemap_readahead_bounds *bounds);
++
++#endif
+--- /dev/null
++++ b/include/linux/lineage_ra_policy.h
+@@ -0,0 +1,34 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _LINUX_LINEAGE_RA_POLICY_H
++#define _LINUX_LINEAGE_RA_POLICY_H
++
++/* Pure page-range arithmetic, shared by the kernel and userspace tests.
++ * Keep the original async marker only if it is inside the surviving range.
++ * Bounds/end are exclusive. Normal callers do not call this helper.
++ */
++static inline int lineage_ra_clip_window(unsigned long index,
++		unsigned long lower, unsigned long upper,
++		unsigned long *start, unsigned long *nr,
++		unsigned long *lookahead)
++{
++	unsigned long end, mark, count, maximum = ~0UL;
++	int marker_valid;
++
++	count = *nr < maximum - index ? *nr : maximum - index;
++	end = index + count;
++	if (index >= lower && count == *nr && end <= upper) {
++		*start = index;
++		return 1;
++	}
++	marker_valid = *lookahead <= count;
++	mark = end - (*lookahead < count ? *lookahead : count);
++	*start = index > lower ? index : lower;
++	if (end > upper)
++		end = upper;
++	if (*start >= end)
++		return 0;
++	*nr = end - *start;
++	*lookahead = marker_valid && mark >= *start && mark < end ? end - mark : 0;
++	return 1;
++}
++#endif
+--- a/mm/filemap.c
++++ b/mm/filemap.c
+@@ -25,6 +25,7 @@
+ #include <linux/syscalls.h>
+ #include <linux/mman.h>
+ #include <linux/pagemap.h>
++#include <linux/lineage_readahead.h>
+ #include <linux/file.h>
+ #include <linux/uio.h>
+ #include <linux/error-injection.h>
+@@ -3303,7 +3304,8 @@
+  * that.  If we didn't pin a file then we return NULL.  The file that is
+  * returned needs to be fput()'ed when we're done with it.
+  */
+-static struct file *do_sync_mmap_readahead(struct vm_fault *vmf)
++static struct file *do_sync_mmap_readahead(struct vm_fault *vmf,
++		const struct filemap_readahead_bounds *bounds)
+ {
+ 	struct file *file = vmf->vma->vm_file;
+ 	struct file_ra_state *ra = &file->f_ra;
+@@ -3313,6 +3315,8 @@
+ 	vm_flags_t vm_flags = vmf->vma->vm_flags;
+ 	bool force_thp_readahead = false;
+ 	unsigned short mmap_miss;
++
++	ractl.bounds = bounds;
+ 
+ 	/* Use the readahead code, even if readahead is disabled */
+ 	if (IS_ENABLED(CONFIG_TRANSPARENT_HUGEPAGE) &&
+@@ -3413,13 +3417,16 @@
+  * was pinned if we have to drop the mmap_lock in order to do IO.
+  */
+ static struct file *do_async_mmap_readahead(struct vm_fault *vmf,
+-					    struct folio *folio)
++					    struct folio *folio,
++		const struct filemap_readahead_bounds *bounds)
+ {
+ 	struct file *file = vmf->vma->vm_file;
+ 	struct file_ra_state *ra = &file->f_ra;
+ 	DEFINE_READAHEAD(ractl, file, ra, file->f_mapping, vmf->pgoff);
+ 	struct file *fpin = NULL;
+ 	unsigned short mmap_miss;
++
++	ractl.bounds = bounds;
+ 
+ 	/* If we don't want any read-ahead, don't bother */
+ 	if (vmf->vma->vm_flags & VM_RAND_READ || !ra->ra_pages)
+@@ -3510,7 +3517,8 @@
+  *
+  * Return: bitwise-OR of %VM_FAULT_ codes.
+  */
+-vm_fault_t filemap_fault(struct vm_fault *vmf)
++static vm_fault_t __filemap_fault(struct vm_fault *vmf,
++		const struct filemap_readahead_bounds *bounds)
+ {
+ 	int error;
+ 	struct file *file = vmf->vma->vm_file;
+@@ -3538,7 +3546,7 @@
+ 		 * the lock.
+ 		 */
+ 		if (!(vmf->flags & FAULT_FLAG_TRIED))
+-			fpin = do_async_mmap_readahead(vmf, folio);
++			fpin = do_async_mmap_readahead(vmf, folio, bounds);
+ 		if (unlikely(!folio_test_uptodate(folio))) {
+ 			filemap_invalidate_lock_shared(mapping);
+ 			mapping_locked = true;
+@@ -3552,7 +3560,7 @@
+ 		count_vm_event(PGMAJFAULT);
+ 		count_memcg_event_mm(vmf->vma->vm_mm, PGMAJFAULT);
+ 		ret = VM_FAULT_MAJOR;
+-		fpin = do_sync_mmap_readahead(vmf);
++		fpin = do_sync_mmap_readahead(vmf, bounds);
+ retry_find:
+ 		/*
+ 		 * See comment in filemap_create_folio() why we need
+@@ -3669,7 +3677,26 @@
+ 		fput(fpin);
+ 	return ret | VM_FAULT_RETRY;
+ }
++
++vm_fault_t filemap_fault(struct vm_fault *vmf)
++{
++	return __filemap_fault(vmf, NULL);
++}
+ EXPORT_SYMBOL(filemap_fault);
++
++vm_fault_t filemap_fault_bounded(struct vm_fault *vmf,
++		const struct filemap_readahead_bounds *bounds)
++{
++	unsigned long alignment = mapping_min_folio_nrpages(vmf->vma->vm_file->f_mapping);
++
++	if (!bounds || bounds->start >= bounds->end ||
++	    vmf->pgoff < bounds->start || vmf->pgoff >= bounds->end ||
++	    !IS_ALIGNED(bounds->start, alignment) ||
++	    !IS_ALIGNED(bounds->end, alignment))
++		return VM_FAULT_SIGBUS;
++	return __filemap_fault(vmf, bounds);
++}
++EXPORT_SYMBOL_GPL(filemap_fault_bounded);
+ 
+ static bool filemap_map_pmd(struct vm_fault *vmf, struct folio *folio,
+ 		pgoff_t start)
+--- a/mm/readahead.c
++++ b/mm/readahead.c
+@@ -121,6 +121,8 @@
+ #include <linux/backing-dev.h>
+ #include <linux/task_io_accounting_ops.h>
+ #include <linux/pagemap.h>
++#include <linux/lineage_readahead.h>
++#include <linux/lineage_ra_policy.h>
+ #include <linux/psi.h>
+ #include <linux/syscalls.h>
+ #include <linux/file.h>
+@@ -208,6 +210,26 @@
+  * must be held by the caller at least in shared mode.  Mutexes may be held by
+  * caller.  May sleep, but will not reenter filesystem to reclaim memory.
+  */
++static bool ra_clip_request(struct readahead_control *ractl,
++		unsigned long *nr, unsigned long *lookahead)
++{
++	const struct filemap_readahead_bounds *bounds = ractl->bounds;
++	pgoff_t index = ractl->_index;
++	pgoff_t start;
++
++	if (!bounds)
++		return true;
++	/* Do not alter file->f_ra window/history. Only the actual materialized
++	 * range is clipped, and PG_readahead retains its absolute position if
++	 * that position survives clipping. No replacement prefetch algorithm.
++	 */
++	if (!lineage_ra_clip_window(index, bounds->start, bounds->end,
++				   &start, nr, lookahead))
++		return false;
++	ractl->_index = start;
++	return true;
++}
++
+ void page_cache_ra_unbounded(struct readahead_control *ractl,
+ 		unsigned long nr_to_read, unsigned long lookahead_size)
+ {
+@@ -227,7 +249,12 @@
+ 	 * filesystems already specify __GFP_NOFS in their mapping's
+ 	 * gfp_mask, but let's be explicit here.
+ 	 */
+-	unsigned int nofs = memalloc_nofs_save();
++	unsigned int nofs;
++
++	if (!ra_clip_request(ractl, &nr_to_read, &lookahead_size))
++		return;
++	index = readahead_index(ractl);
++	nofs = memalloc_nofs_save();
+ 
+ 	lockdep_assert_held(&mapping->invalidate_lock);
+ 
+@@ -485,6 +512,12 @@
+ 	}
+ 
+ 	limit = min(limit, index + ra->size - 1);
++	if (ractl->bounds) {
++		index = max(index, ractl->bounds->start);
++		limit = min(limit, ractl->bounds->end - 1);
++		if (index > limit)
++			return;
++	}
+ 
+ 	new_order = min(mapping_max_folio_order(mapping), new_order);
+ 	new_order = min_t(unsigned int, new_order, ilog2(ra->size));
+@@ -774,6 +807,8 @@
+ 	unsigned int min_order = mapping_min_folio_order(mapping);
+ 
+ 	new_index = new_start / PAGE_SIZE;
++	if (ractl->bounds)
++		new_index = max(new_index, ractl->bounds->start);
+ 	/*
+ 	 * Readahead code should have aligned the ractl->_index to
+ 	 * min_nrpages before calling readahead aops.
+@@ -813,6 +848,11 @@
+ 	while (ractl->_nr_pages < new_nr_pages) {
+ 		unsigned long index = ractl->_index + ractl->_nr_pages;
+ 		struct folio *folio = xa_load(&mapping->i_pages, index);
++
++		if (ractl->bounds &&
++		    (index >= ractl->bounds->end ||
++		     min_nrpages > ractl->bounds->end - index))
++			return;
+ 
+ 		if (folio && !xa_is_value(folio))
+ 			return; /* Folio apparently present */

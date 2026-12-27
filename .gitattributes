@@ -1,0 +1,2 @@
+# Unified patch context lines contain a leading space before source tabs.
+*.patch -whitespace

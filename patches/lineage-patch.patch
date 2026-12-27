@@ -1,0 +1,690 @@
+diff --git a/fs/inode.c b/fs/inode.c
+--- a/fs/inode.c
++++ b/fs/inode.c
+@@ -487,6 +487,9 @@
+ 	INIT_LIST_HEAD(&mapping->i_private_list);
+ 	spin_lock_init(&mapping->i_private_lock);
+ 	mapping->i_mmap = RB_ROOT_CACHED;
++#ifdef CONFIG_LINEAGE_FILE_RMAP
++	mapping->i_lineage_mmap = RB_ROOT_CACHED;
++#endif
+ }
+ 
+ void address_space_init_once(struct address_space *mapping)
+diff --git a/include/linux/fs.h b/include/linux/fs.h
+--- a/include/linux/fs.h
++++ b/include/linux/fs.h
+@@ -478,6 +478,10 @@
+ 	atomic_t		nr_thps;
+ #endif
+ 	struct rb_root_cached	i_mmap;
++#ifdef CONFIG_LINEAGE_FILE_RMAP
++	/* Mixed-file VMA run records, protected by i_mmap_rwsem. */
++	struct rb_root_cached	i_lineage_mmap;
++#endif
+ 	unsigned long		nrpages;
+ 	pgoff_t			writeback_index;
+ 	const struct address_space_operations *a_ops;
+@@ -552,6 +556,10 @@
+  */
+ static inline int mapping_mapped(const struct address_space *mapping)
+ {
++#ifdef CONFIG_LINEAGE_FILE_RMAP
++	if (!RB_EMPTY_ROOT(&mapping->i_lineage_mmap.rb_root))
++		return 1;
++#endif
+ 	return	!RB_EMPTY_ROOT(&mapping->i_mmap.rb_root);
+ }
+ 
+diff --git a/include/linux/lineage_rmap.h b/include/linux/lineage_rmap.h
+new file mode 100644
+--- /dev/null
++++ b/include/linux/lineage_rmap.h
+@@ -0,0 +1,44 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _LINUX_LINEAGE_RMAP_H
++#define _LINUX_LINEAGE_RMAP_H
++
++#include <linux/types.h>
++
++#define LINEAGE_FILE_RMAP_API 2
++struct file;
++struct folio;
++struct address_space;
++struct vm_area_struct;
++struct rmap_walk_control;
++struct lineage_rmap_registration;
++
++/* Experimental API: the owning real VMA must remain at a fixed address,
++ * reject splits/mremap/mprotect, and unregister at file_rmap_unlink before
++ * page-table storage and the VMA can be freed. Sources must be immutable
++ * regular files. Runs must cover the VMA exactly in ascending HVA order.
++ * Registration holds inode write denial until unlink, and rejects existing
++ * writable opens. This is not protection against privileged filesystem bypass.
++ * This API does not implement general truncate/hwpoison handling. */
++struct lineage_rmap_run {
++	struct file *file;
++	unsigned long address;
++	unsigned long pages;
++	pgoff_t pgoff;
++};
++
++struct lineage_rmap_registration *lineage_rmap_register(
++	struct vm_area_struct *vma, const struct lineage_rmap_run *runs,
++	unsigned int count);
++/* The caller must keep peer registered for the duration of this call and
++ * guarantee identical immutable routing (source, offset and run boundaries)
++ * relative to each VMA's start. */
++struct lineage_rmap_registration *lineage_rmap_reuse(
++	struct vm_area_struct *vma, const struct lineage_rmap_registration *peer);
++void lineage_rmap_unregister(struct lineage_rmap_registration *registration);
++
++/* Internal MM entry point. Caller holds mapping->i_mmap_rwsem for read or
++ * write. Returns false when the callback requests the entire walk to stop. */
++bool lineage_rmap_walk(struct address_space *mapping, pgoff_t first,
++	pgoff_t last, struct folio *folio, struct rmap_walk_control *rwc);
++
++#endif
+diff --git a/include/linux/mm.h b/include/linux/mm.h
+--- a/include/linux/mm.h
++++ b/include/linux/mm.h
+@@ -753,6 +753,14 @@
+ 	 * Context: User context.  May sleep.  Caller holds mmap_lock.
+ 	 */
+ 	void (*close)(struct vm_area_struct * area);
++#ifdef CONFIG_LINEAGE_FILE_RMAP
++	/* Experimental fixed-VMA file rmap. Unlink before page-table free. */
++	void (*file_rmap_unlink)(struct vm_area_struct *vma);
++	pgoff_t (*file_rmap_offset)(struct vm_area_struct *vma,
++		unsigned long address, unsigned long *run_end);
++	void (*file_rmap_mappings)(struct vm_area_struct *vma,
++		void (*visit)(struct mm_struct *, struct address_space *));
++#endif
+ 	/* Called any time before splitting to check if it's allowed */
+ 	int (*may_split)(struct vm_area_struct *area, unsigned long addr);
+ 	int (*mremap)(struct vm_area_struct *area);
+diff --git a/include/linux/rmap.h b/include/linux/rmap.h
+--- a/include/linux/rmap.h
++++ b/include/linux/rmap.h
+@@ -871,6 +871,9 @@
+ 	pte_t *pte;
+ 	spinlock_t *ptl;
+ 	unsigned int flags;
++#ifdef CONFIG_LINEAGE_FILE_RMAP
++	unsigned long lineage_end; /* fixed limit for one alias run */
++#endif
+ };
+ 
+ #define DEFINE_FOLIO_VMA_WALK(name, _folio, _vma, _address, _flags)	\
+diff --git a/mm/Kconfig b/mm/Kconfig
+--- a/mm/Kconfig
++++ b/mm/Kconfig
+@@ -1,6 +1,16 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ 
+ menu "Memory Management options"
++
++config LINEAGE_FILE_RMAP
++	bool "Experimental fixed-address mixed-file VMA reverse mapping"
++	depends on MMU
++	default n
++	help
++	  Research-only support for immutable-file run reverse mappings attached
++	  to a single real VMA. Registered VMAs must reject splitting, moving and
++	  protection changes. File truncate/hwpoison traversal is not integrated.
++	  This is not a production-ready general-purpose mmap facility.
+ 
+ #
+ # For some reason microblaze and nios2 hard code SWAP=n.  Hopefully we can
+diff --git a/mm/Makefile b/mm/Makefile
+--- a/mm/Makefile
++++ b/mm/Makefile
+@@ -150,3 +150,5 @@
+ obj-$(CONFIG_EXECMEM) += execmem.o
+ obj-$(CONFIG_TMPFS_QUOTA) += shmem_quota.o
+ obj-$(CONFIG_LAZY_MMU_MODE_KUNIT_TEST) += tests/lazy_mmu_mode_kunit.o
++
++obj-$(CONFIG_LINEAGE_FILE_RMAP) += lineage_rmap.o
+diff --git a/mm/internal.h b/mm/internal.h
+--- a/mm/internal.h
++++ b/mm/internal.h
+@@ -1185,6 +1185,25 @@
+ 	pgoff_t pgoff;
+ 	unsigned long address;
+ 
++#ifdef CONFIG_LINEAGE_FILE_RMAP
++	if (vma->vm_ops && vma->vm_ops->file_rmap_offset &&
++	    !folio_test_anon(pfn_folio(pvmw->pfn))) {
++		unsigned long run_end, pages;
++		pgoff_t source;
++
++		if (pvmw->lineage_end)
++			return pvmw->lineage_end;
++		source = vma->vm_ops->file_rmap_offset(vma, pvmw->address, &run_end);
++		if (WARN_ON_ONCE(source < pvmw->pgoff ||
++				source - pvmw->pgoff >= pvmw->nr_pages ||
++				run_end <= pvmw->address || run_end > vma->vm_end))
++			return pvmw->address;
++		pages = min(pvmw->nr_pages - (source - pvmw->pgoff),
++			    (run_end - pvmw->address) >> PAGE_SHIFT);
++		pvmw->lineage_end = pvmw->address + (pages << PAGE_SHIFT);
++		return pvmw->lineage_end;
++	}
++#endif
+ 	/* Common case, plus ->pgoff is invalid for KSM */
+ 	if (pvmw->nr_pages == 1)
+ 		return pvmw->address + PAGE_SIZE;
+diff --git a/mm/lineage_rmap.c b/mm/lineage_rmap.c
+new file mode 100644
+--- /dev/null
++++ b/mm/lineage_rmap.c
+@@ -0,0 +1,382 @@
++// SPDX-License-Identifier: GPL-2.0
++/* Fixed-address mixed-file VMA reverse mappings. Experimental, opt-in. */
++#include <linux/bitops.h>
++#include <linux/err.h>
++#include <linux/file.h>
++#include <linux/fs.h>
++#include <linux/hash.h>
++#include <linux/hugetlb.h>
++#include <linux/init.h>
++#include <linux/interval_tree_generic.h>
++#include <linux/lineage_rmap.h>
++#include <linux/mm.h>
++#include <linux/module.h>
++#include <linux/rmap.h>
++#include <linux/shmem_fs.h>
++#include <linux/slab.h>
++
++/* Each layout describes one complete RAM region, relative to the VMA base. */
++struct lineage_rmap_layout;
++
++struct lineage_rmap_entry {
++	struct rb_node rb;
++	pgoff_t subtree_last;
++	pgoff_t first;
++	pgoff_t last;
++	struct file *file;
++	struct lineage_rmap_layout *layout;
++	unsigned long offset;
++};
++
++struct lineage_rmap_registration {
++	struct list_head member;
++	struct vm_area_struct *vma;
++	struct lineage_rmap_layout *layout;
++};
++
++struct lineage_rmap_bucket {
++	struct mutex lock;
++	struct list_head layouts;
++};
++
++struct lineage_rmap_layout {
++	struct list_head cached;
++	unsigned long key;
++	unsigned int count;
++	struct lineage_rmap_entry *entries;
++	struct rw_semaphore members_lock;
++	struct list_head members;
++};
++
++#define LINEAGE_BUCKET_BITS 6
++static struct lineage_rmap_bucket buckets[1 << LINEAGE_BUCKET_BITS];
++
++static int __init lineage_init_buckets(void)
++{
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(buckets); i++) {
++		mutex_init(&buckets[i].lock);
++		INIT_LIST_HEAD(&buckets[i].layouts);
++	}
++	return 0;
++}
++core_initcall(lineage_init_buckets);
++
++static inline pgoff_t lineage_first(struct lineage_rmap_entry *entry)
++{
++	return entry->first;
++}
++
++static inline pgoff_t lineage_last(struct lineage_rmap_entry *entry)
++{
++	return entry->last;
++}
++
++INTERVAL_TREE_DEFINE(struct lineage_rmap_entry, rb, pgoff_t, subtree_last,
++	lineage_first, lineage_last, static, lineage_tree)
++
++/* Group a bounded window by address_space, even when sources alternate. */
++#define LINEAGE_RMAP_BATCH_SIZE 32
++
++static void lineage_publish_entries(struct lineage_rmap_entry *entries,
++				    unsigned int count)
++{
++	while (count) {
++		unsigned int nr = min(count, (unsigned int)LINEAGE_RMAP_BATCH_SIZE);
++		unsigned long pending = GENMASK(nr - 1, 0);
++
++		while (pending) {
++			struct address_space *mapping = entries[__ffs(pending)].file->f_mapping;
++			unsigned long group = 0;
++			unsigned int i;
++
++			/* Collect outside the lock. All file references are held. */
++			for_each_set_bit(i, &pending, nr) {
++				if (entries[i].file->f_mapping == mapping)
++					__set_bit(i, &group);
++			}
++			pending &= ~group;
++
++			i_mmap_lock_write(mapping);
++			for_each_set_bit(i, &group, nr) {
++				lineage_tree_insert(&entries[i], &mapping->i_lineage_mmap);
++			}
++			i_mmap_unlock_write(mapping);
++		}
++		entries += nr;
++		count -= nr;
++		cond_resched();
++	}
++}
++
++/* A hash selects candidates only. Validate every caller's descriptors and
++ * geometry, then compare the entire ordered routing before sharing a layout.
++ */
++static int lineage_layout_key(struct vm_area_struct *vma,
++		const struct lineage_rmap_run *runs, unsigned int count,
++		unsigned long *key)
++{
++	unsigned long next = vma->vm_start, hash = count;
++	unsigned int i;
++
++	for (i = 0; i < count; i++) {
++		const struct lineage_rmap_run *run = &runs[i];
++		unsigned long bytes;
++
++		if (!run->file || !S_ISREG(file_inode(run->file)->i_mode) ||
++		    is_file_hugepages(run->file) || shmem_file(run->file) ||
++		    IS_DAX(file_inode(run->file)) ||
++		    !(run->file->f_mode & FMODE_READ) ||
++		    (run->file->f_mode & FMODE_WRITE) || !run->pages ||
++		    run->pages > (ULONG_MAX >> PAGE_SHIFT) ||
++		    run->pgoff > ULONG_MAX - (run->pages - 1))
++			return -EINVAL;
++		bytes = run->pages << PAGE_SHIFT;
++		if (!PAGE_ALIGNED(run->address) || run->address != next ||
++		    run->address >= vma->vm_end || bytes > vma->vm_end - run->address)
++			return -EINVAL;
++		hash = (hash ^ (unsigned long)run->file->f_mapping) * GOLDEN_RATIO_PRIME;
++		hash = (hash ^ run->pgoff) * GOLDEN_RATIO_PRIME;
++		hash = (hash ^ run->pages) * GOLDEN_RATIO_PRIME;
++		next += bytes;
++		cond_resched();
++	}
++	if (next != vma->vm_end)
++		return -EINVAL;
++	*key = hash;
++	return 0;
++}
++
++static bool lineage_layout_matches(const struct lineage_rmap_layout *layout,
++		const struct lineage_rmap_run *runs, unsigned int count)
++{
++	unsigned int i;
++
++	if (layout->count != count)
++		return false;
++	for (i = 0; i < count; i++) {
++		const struct lineage_rmap_entry *entry = &layout->entries[i];
++
++		if (entry->file->f_mapping != runs[i].file->f_mapping ||
++		    file_inode(entry->file) != file_inode(runs[i].file) ||
++		    entry->first != runs[i].pgoff ||
++		    entry->last - entry->first + 1 != runs[i].pages)
++			return false;
++	}
++	return true;
++}
++
++static void lineage_free_layout(struct lineage_rmap_layout *layout, bool published)
++{
++	unsigned int i;
++
++	for (i = 0; i < layout->count; i++) {
++		struct lineage_rmap_entry *entry = &layout->entries[i];
++		struct address_space *mapping = entry->file->f_mapping;
++
++		if (published) {
++			i_mmap_lock_write(mapping);
++			lineage_tree_remove(entry, &mapping->i_lineage_mmap);
++			i_mmap_unlock_write(mapping);
++		}
++		allow_write_access(entry->file);
++		fput(entry->file);
++		cond_resched();
++	}
++	kvfree(layout->entries);
++	kfree(layout);
++}
++
++static struct lineage_rmap_layout *lineage_create_layout(
++		const struct lineage_rmap_run *runs, unsigned int count,
++		unsigned long key)
++{
++	struct lineage_rmap_layout *layout;
++	unsigned int i;
++	int error;
++
++	layout = kzalloc(sizeof(*layout), GFP_KERNEL);
++	if (!layout)
++		return ERR_PTR(-ENOMEM);
++	layout->entries = kvcalloc(count, sizeof(*layout->entries), GFP_KERNEL);
++	if (!layout->entries) {
++		kfree(layout);
++		return ERR_PTR(-ENOMEM);
++	}
++	layout->key = key;
++	init_rwsem(&layout->members_lock);
++	INIT_LIST_HEAD(&layout->members);
++	for (i = 0; i < count; i++) {
++		const struct lineage_rmap_run *run = &runs[i];
++		struct lineage_rmap_entry *entry = &layout->entries[i];
++		u64 size, offset, bytes = (u64)run->pages << PAGE_SHIFT;
++
++		error = deny_write_access(run->file);
++		if (error)
++			goto invalid;
++		entry->file = get_file(run->file);
++		layout->count++;
++		size = i_size_read(file_inode(run->file));
++		offset = (u64)run->pgoff << PAGE_SHIFT;
++		if ((u64)run->pgoff > ((u64)LLONG_MAX >> PAGE_SHIFT) ||
++		    offset > size || bytes > size - offset) {
++			error = -EINVAL;
++			goto invalid;
++		}
++		entry->first = run->pgoff;
++		entry->last = run->pgoff + run->pages - 1;
++		entry->offset = run->address - runs[0].address;
++		entry->layout = layout;
++	}
++	lineage_publish_entries(layout->entries, count);
++	return layout;
++invalid:
++	lineage_free_layout(layout, false);
++	return ERR_PTR(error);
++}
++
++static bool lineage_valid_vma(struct vm_area_struct *vma)
++{
++	/* Ordinary file VMAs already participate in i_mmap: registering them
++	 * here as well would visit and account the same PTE twice. */
++	return !(!vma->vm_file || !S_ISCHR(file_inode(vma->vm_file)->i_mode) ||
++	    !vma->vm_ops || !vma->vm_ops->file_rmap_unlink ||
++	    !vma->vm_ops->file_rmap_offset || !vma->vm_ops->may_split ||
++	    !vma->vm_ops->file_rmap_mappings ||
++	    !vma->vm_ops->mprotect || !(vma->vm_flags & VM_DONTCOPY) ||
++	    !(vma->vm_flags & VM_DONTEXPAND) || (vma->vm_flags & VM_SHARED));
++}
++
++static void lineage_attach_vma(struct lineage_rmap_layout *layout,
++		struct lineage_rmap_registration *registration, struct vm_area_struct *vma)
++{
++	registration->vma = vma;
++	registration->layout = layout;
++	down_write(&layout->members_lock);
++	list_add_tail(&registration->member, &layout->members);
++	up_write(&layout->members_lock);
++}
++
++struct lineage_rmap_registration *lineage_rmap_register(
++	struct vm_area_struct *vma, const struct lineage_rmap_run *runs,
++	unsigned int count)
++{
++	struct lineage_rmap_registration *registration;
++	struct lineage_rmap_layout *layout;
++	struct lineage_rmap_bucket *bucket;
++	unsigned long key;
++	int error;
++
++	if (!count || !lineage_valid_vma(vma))
++		return ERR_PTR(-EINVAL);
++	error = lineage_layout_key(vma, runs, count, &key);
++	if (error)
++		return ERR_PTR(error);
++	registration = kmalloc(sizeof(*registration), GFP_KERNEL);
++	if (!registration)
++		return ERR_PTR(-ENOMEM);
++	bucket = &buckets[hash_long(key, LINEAGE_BUCKET_BITS)];
++	mutex_lock(&bucket->lock);
++	list_for_each_entry(layout, &bucket->layouts, cached) {
++		if (layout->key == key && lineage_layout_matches(layout, runs, count))
++			goto attach;
++	}
++	layout = lineage_create_layout(runs, count, key);
++	if (IS_ERR(layout)) {
++		mutex_unlock(&bucket->lock);
++		kfree(registration);
++		return ERR_CAST(layout);
++	}
++	list_add(&layout->cached, &bucket->layouts);
++attach:
++	lineage_attach_vma(layout, registration, vma);
++	mutex_unlock(&bucket->lock);
++	return registration;
++}
++EXPORT_SYMBOL_GPL(lineage_rmap_register);
++
++struct lineage_rmap_registration *lineage_rmap_reuse(
++	struct vm_area_struct *vma, const struct lineage_rmap_registration *peer)
++{
++	struct lineage_rmap_registration *registration;
++
++	if (!lineage_valid_vma(vma) ||
++	    vma->vm_end - vma->vm_start != peer->vma->vm_end - peer->vma->vm_start)
++		return ERR_PTR(-EINVAL);
++	registration = kmalloc(sizeof(*registration), GFP_KERNEL);
++	if (!registration)
++		return ERR_PTR(-ENOMEM);
++	lineage_attach_vma(peer->layout, registration, vma);
++	return registration;
++}
++EXPORT_SYMBOL_GPL(lineage_rmap_reuse);
++
++void lineage_rmap_unregister(struct lineage_rmap_registration *registration)
++{
++	struct lineage_rmap_layout *layout;
++	struct lineage_rmap_bucket *bucket;
++	bool last;
++
++	if (!registration)
++		return;
++	layout = registration->layout;
++	bucket = &buckets[hash_long(layout->key, LINEAGE_BUCKET_BITS)];
++	mutex_lock(&bucket->lock);
++	down_write(&layout->members_lock);
++	list_del(&registration->member);
++	last = list_empty(&layout->members);
++	up_write(&layout->members_lock);
++	if (last)
++		list_del(&layout->cached);
++	mutex_unlock(&bucket->lock);
++	kfree(registration);
++	/* No member or registry lookup can now reuse the retired layout.
++	 * Removing each node under its mapping lock drains existing walkers.
++	 */
++	if (last)
++		lineage_free_layout(layout, true);
++}
++EXPORT_SYMBOL_GPL(lineage_rmap_unregister);
++
++bool lineage_rmap_walk(struct address_space *mapping, pgoff_t first,
++	pgoff_t last, struct folio *folio, struct rmap_walk_control *rwc)
++{
++	struct lineage_rmap_entry *entry;
++
++	lockdep_assert_held(&mapping->i_mmap_rwsem);
++	for (entry = lineage_tree_iter_first(&mapping->i_lineage_mmap, first, last);
++	     entry; entry = lineage_tree_iter_next(entry, first, last)) {
++		struct lineage_rmap_layout *layout = entry->layout;
++		struct lineage_rmap_registration *reg;
++		unsigned long offset = entry->offset +
++			((max(first, entry->first) - entry->first) << PAGE_SHIFT);
++		bool more = true;
++
++		if (rwc->try_lock) {
++			if (!down_read_trylock(&layout->members_lock)) {
++				rwc->contended = true;
++				return false;
++			}
++		} else {
++			down_read(&layout->members_lock);
++		}
++		list_for_each_entry(reg, &layout->members, member) {
++			struct vm_area_struct *vma = reg->vma;
++			unsigned long address = vma->vm_start + offset;
++
++			cond_resched();
++			if (rwc->invalid_vma && rwc->invalid_vma(vma, rwc->arg))
++				continue;
++			if (!rwc->rmap_one(folio, vma, address, rwc->arg) ||
++			    (rwc->done && rwc->done(folio))) {
++				more = false;
++				break;
++			}
++		}
++		up_read(&layout->members_lock);
++		if (!more)
++			return false;
++	}
++	return true;
++}
+diff --git a/mm/madvise.c b/mm/madvise.c
+--- a/mm/madvise.c
++++ b/mm/madvise.c
+@@ -156,6 +156,11 @@
+ 	bool set_new_anon_name = madv_behavior->behavior == __MADV_SET_ANON_VMA_NAME;
+ 	VMA_ITERATOR(vmi, madv_behavior->mm, range->start);
+ 
++#ifdef CONFIG_LINEAGE_FILE_RMAP
++	/* In particular, do not allow MADV_DOFORK to bypass DONTCOPY. */
++	if (vma->vm_ops && vma->vm_ops->file_rmap_unlink)
++		return -EOPNOTSUPP;
++#endif
+ 	if (new_flags == vma->vm_flags && (!set_new_anon_name ||
+ 			anon_vma_name_eq(anon_vma_name(vma), anon_name)))
+ 		return 0;
+diff --git a/mm/migrate.c b/mm/migrate.c
+--- a/mm/migrate.c
++++ b/mm/migrate.c
+@@ -358,8 +358,18 @@
+ 		unsigned long idx = 0;
+ 
+ 		/* pgoff is invalid for ksm pages, but they are never large */
+-		if (folio_test_large(folio) && !folio_test_hugetlb(folio))
+-			idx = linear_page_index(vma, pvmw.address) - pvmw.pgoff;
++		if (folio_test_large(folio) && !folio_test_hugetlb(folio)) {
++#ifdef CONFIG_LINEAGE_FILE_RMAP
++			if (!folio_test_anon(folio) && vma->vm_ops &&
++			    vma->vm_ops->file_rmap_offset) {
++				unsigned long run_end;
++
++				idx = vma->vm_ops->file_rmap_offset(vma,
++					pvmw.address, &run_end) - pvmw.pgoff;
++			} else
++#endif
++				idx = linear_page_index(vma, pvmw.address) - pvmw.pgoff;
++		}
+ 		new = folio_page(folio, idx);
+ 
+ #ifdef CONFIG_ARCH_ENABLE_THP_MIGRATION
+diff --git a/mm/mremap.c b/mm/mremap.c
+--- a/mm/mremap.c
++++ b/mm/mremap.c
+@@ -1661,6 +1661,11 @@
+ 
+ 	if (!vma)
+ 		return -EFAULT;
++#ifdef CONFIG_LINEAGE_FILE_RMAP
++	/* Initial API permits fixed-address, unsplittable mappings only. */
++	if (vma->vm_ops && vma->vm_ops->file_rmap_unlink)
++		return -EOPNOTSUPP;
++#endif
+ 
+ 	/* If mseal()'d, mremap() is prohibited. */
+ 	if (vma_is_sealed(vma))
+diff --git a/mm/rmap.c b/mm/rmap.c
+--- a/mm/rmap.c
++++ b/mm/rmap.c
+@@ -62,6 +62,9 @@
+ #include <linux/init.h>
+ #include <linux/ksm.h>
+ #include <linux/rmap.h>
++#ifdef CONFIG_LINEAGE_FILE_RMAP
++#include <linux/lineage_rmap.h>
++#endif
+ #include <linux/rcupdate.h>
+ #include <linux/export.h>
+ #include <linux/memcontrol.h>
+@@ -3060,6 +3063,9 @@
+ 		if (rwc->done && rwc->done(folio))
+ 			goto done;
+ 	}
++#ifdef CONFIG_LINEAGE_FILE_RMAP
++	lineage_rmap_walk(mapping, pgoff_start, pgoff_end, folio, rwc);
++#endif
+ done:
+ 	if (!locked)
+ 		i_mmap_unlock_read(mapping);
+diff --git a/mm/vma.c b/mm/vma.c
+--- a/mm/vma.c
++++ b/mm/vma.c
+@@ -1790,6 +1790,10 @@
+ void unlink_file_vma_batch_add(struct unlink_vma_file_batch *vb,
+ 			       struct vm_area_struct *vma)
+ {
++#ifdef CONFIG_LINEAGE_FILE_RMAP
++	if (vma->vm_ops && vma->vm_ops->file_rmap_unlink)
++		vma->vm_ops->file_rmap_unlink(vma);
++#endif
+ 	if (vma->vm_file == NULL)
+ 		return;
+ 
+@@ -2232,6 +2236,10 @@
+ 		if (vma->vm_file && vma->vm_file->f_mapping &&
+ 				!is_vm_hugetlb_page(vma))
+ 			vm_lock_mapping(mm, vma->vm_file->f_mapping);
++#ifdef CONFIG_LINEAGE_FILE_RMAP
++		if (vma->vm_ops && vma->vm_ops->file_rmap_mappings)
++			vma->vm_ops->file_rmap_mappings(vma, vm_lock_mapping);
++#endif
+ 	}
+ 
+ 	vma_iter_init(&vmi, mm, 0);
+@@ -2290,6 +2298,13 @@
+  * The mmap_lock cannot be released by the caller until
+  * mm_drop_all_locks() returns.
+  */
++#ifdef CONFIG_LINEAGE_FILE_RMAP
++static void lineage_unlock_mapping(struct mm_struct *mm, struct address_space *mapping)
++{
++	vm_unlock_mapping(mapping);
++}
++#endif
++
+ void mm_drop_all_locks(struct mm_struct *mm)
+ {
+ 	struct vm_area_struct *vma;
+@@ -2305,6 +2320,10 @@
+ 				vm_unlock_anon_vma(avc->anon_vma);
+ 		if (vma->vm_file && vma->vm_file->f_mapping)
+ 			vm_unlock_mapping(vma->vm_file->f_mapping);
++#ifdef CONFIG_LINEAGE_FILE_RMAP
++		if (vma->vm_ops && vma->vm_ops->file_rmap_mappings)
++			vma->vm_ops->file_rmap_mappings(vma, lineage_unlock_mapping);
++#endif
+ 	}
+ 
+ 	mutex_unlock(&mm_all_locks_mutex);

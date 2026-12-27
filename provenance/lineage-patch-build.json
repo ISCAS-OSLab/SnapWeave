@@ -1,0 +1,8 @@
+{
+  "kernel_release": "7.0.14-lineage-patch",
+  "config": "config/lineage-patch.config",
+  "config_sha256": "91e78dd3163337d3548f1d944004f25e1fadd90f9761b46a560f5663fcb1bbce",
+  "config_origin": "Experiment configuration with only CONFIG_LOCALVERSION renamed for the public build.",
+  "note": "Build configuration, not a kernel binary or runtime module parameter record.",
+  "experiment_config_sha256": "359c4adeda6cc7338bebb920e0820b7be754a7757ac4b9164234729e55a018db"
+}

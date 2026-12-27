@@ -1,0 +1,40 @@
+# Local deployments, virtual disks and experiment output
+_work/
+results/
+cache/
+*.qcow2
+*.raw
+*.img
+
+# Local configuration and credentials
+config/*.local.sh
+config/*-model.sh
+!config/*.example.sh
+*.env
+.env
+.env.*
+*.pem
+
+# Python environments and generated files
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Builder, kernel modules and test binaries
+builder/build/
+*.o
+*.ko
+*.mod
+*.mod.c
+*.cmd
+Module.symvers
+modules.order
+code/snapweave/snapweave_test
+code/snapweave/test_ra_window
+
+# Local OSWorld inputs
+opus-actions.jsonl
+traj.jsonl
+results_opus4.7_500steps*/
+results_opus4.7_500steps.zip

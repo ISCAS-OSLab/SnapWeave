@@ -1,0 +1,22 @@
+--- a/mm/filemap.c
++++ b/mm/filemap.c
+@@ -26,6 +26,7 @@
+ #include <linux/mman.h>
+ #include <linux/pagemap.h>
+ #include <linux/lineage_readahead.h>
++#include <linux/lineage_vma_ra.h>
+ #include <linux/file.h>
+ #include <linux/uio.h>
+ #include <linux/error-injection.h>
+@@ -3679,8 +3680,12 @@
+ }
+ 
+ vm_fault_t filemap_fault(struct vm_fault *vmf)
+ {
++	struct filemap_readahead_bounds bounds;
++
++	if (lineage_vma_ra_bounds(vmf, &bounds))
++		return __filemap_fault(vmf, &bounds);
+ 	return __filemap_fault(vmf, NULL);
+ }
+ EXPORT_SYMBOL(filemap_fault);

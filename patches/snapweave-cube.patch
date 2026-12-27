@@ -1,0 +1,2085 @@
+diff --git a/CubeAPI/src/services/sandboxes.rs b/CubeAPI/src/services/sandboxes.rs
+--- a/CubeAPI/src/services/sandboxes.rs
++++ b/CubeAPI/src/services/sandboxes.rs
+@@ -62,6 +62,24 @@
+     "IFS",
+ ];
+ 
++
++// Only this exact metadata key is promoted into a Host restore annotation.
++// Other user metadata remains labels, including unrelated cube.vm.* keys.
++fn promote_lineage_metadata(
++    metadata: &mut HashMap<String, String>,
++    annotations: &mut HashMap<String, String>,
++) {
++    if let Some(value) = metadata.remove("cube.vm.snapshot.lineage_manifest_url") {
++        let value = value.trim();
++        if !value.is_empty() {
++            annotations.insert(
++                "cube.vm.snapshot.lineage_manifest_url".to_string(),
++                value.to_string(),
++            );
++        }
++    }
++}
++
+ #[derive(Clone)]
+ pub struct SandboxService {
+     cubemaster: CubeMasterClient,
+@@ -189,6 +207,7 @@
+             if let Some(value) = meta.remove(HOSTDIR_MOUNT_KEY) {
+                 annotations.insert(HOSTDIR_MOUNT_KEY.to_string(), value);
+             }
++            promote_lineage_metadata(&mut meta, &mut annotations);
+             meta
+         });
+ 
+@@ -2881,3 +2900,48 @@
+         assert!(!has_mounts, "no mounts → containers should stay empty");
+     }
+ }
++
++#[cfg(test)]
++mod lineage_metadata_tests {
++    use super::promote_lineage_metadata;
++    use std::collections::HashMap;
++
++    #[test]
++    fn promotes_only_exact_lineage_key() {
++        let mut metadata = HashMap::from([
++            ("cube.vm.snapshot.lineage_manifest_url".to_string(), " /tmp/run.manifest.json ".to_string()),
++            ("cube.vm.other".to_string(), "user-value".to_string()),
++            ("team".to_string(), "research".to_string()),
++        ]);
++        let mut annotations = HashMap::from([("existing".to_string(), "preserved".to_string())]);
++        promote_lineage_metadata(&mut metadata, &mut annotations);
++        assert_eq!(annotations["cube.vm.snapshot.lineage_manifest_url"], "/tmp/run.manifest.json");
++        assert_eq!(annotations["existing"], "preserved");
++        assert_eq!(metadata.len(), 2);
++        assert_eq!(metadata["cube.vm.other"], "user-value");
++        assert!(!annotations.contains_key("cube.vm.other"));
++        assert!(!annotations.contains_key("team"));
++    }
++
++    #[test]
++    fn ignores_empty_manifest_without_promoting_neighbors() {
++        let mut metadata = HashMap::from([
++            ("cube.vm.snapshot.lineage_manifest_url".to_string(), "  ".to_string()),
++            ("cube.vm.snapshot.lineage_manifest_url.extra".to_string(), "value".to_string()),
++        ]);
++        let mut annotations = HashMap::new();
++        promote_lineage_metadata(&mut metadata, &mut annotations);
++        assert!(annotations.is_empty());
++        assert_eq!(metadata.len(), 1);
++    }
++
++    #[test]
++    fn metadata_without_lineage_remains_unchanged() {
++        let mut metadata = HashMap::from([("label".to_string(), "value".to_string())]);
++        let before = metadata.clone();
++        let mut annotations = HashMap::new();
++        promote_lineage_metadata(&mut metadata, &mut annotations);
++        assert_eq!(metadata, before);
++        assert!(annotations.is_empty());
++    }
++}
+diff --git a/CubeMaster/pkg/base/constants/constants.go b/CubeMaster/pkg/base/constants/constants.go
+--- a/CubeMaster/pkg/base/constants/constants.go
++++ b/CubeMaster/pkg/base/constants/constants.go
+@@ -64,6 +64,8 @@
+ 	CubeAnnotationsNumaNode                 = "cube.master.instance.numa_node"
+ 	CubeAnnotationsFallbackToSlowPath       = "cube.master.fallback_to_slow_path"
+ 	CubeAnnotationsSystemDiskSize           = "cube.master.system_disk_size"
++	// Forward this exact restore control outside the cube.master namespace.
++	CubeAnnotationSnapshotLineageManifestURL = "cube.vm.snapshot.lineage_manifest_url"
+ 
+ 	CubeAnnotationsAppSnapshotCreate         = "cube.master.appsnapshot.create"
+ 	CubeAnnotationAppSnapshotTemplateID      = "cube.master.appsnapshot.template.id"
+diff --git a/CubeMaster/pkg/service/httpservice/cube/cubeboxutil.go b/CubeMaster/pkg/service/httpservice/cube/cubeboxutil.go
+--- a/CubeMaster/pkg/service/httpservice/cube/cubeboxutil.go
++++ b/CubeMaster/pkg/service/httpservice/cube/cubeboxutil.go
+@@ -245,6 +245,10 @@
+ 			reqOut.Annotations = make(map[string]string)
+ 		}
+ 		for k, v := range reqIn.Annotations {
++			// A manifest is bound to one restore request, never inherited.
++			if k == constants.CubeAnnotationSnapshotLineageManifestURL {
++				continue
++			}
+ 			if k == constants.AnnotationsNetID {
+ 				if _, ok := reqOut.Annotations[constants.AnnotationsNetID]; ok {
+ 
+diff --git a/CubeMaster/pkg/service/httpservice/cube/cubeboxutil_test.go b/CubeMaster/pkg/service/httpservice/cube/cubeboxutil_test.go
+--- a/CubeMaster/pkg/service/httpservice/cube/cubeboxutil_test.go
++++ b/CubeMaster/pkg/service/httpservice/cube/cubeboxutil_test.go
+@@ -222,3 +222,26 @@
+ func strPtr(s string) *string {
+ 	return &s
+ }
++
++func TestLineageManifestIsRequestScoped(t *testing.T) {
++	const key = "cube.vm.snapshot.lineage_manifest_url"
++	for _, requested := range []string{"/tmp/new.manifest.json", ""} {
++		t.Run(requested, func(t *testing.T) {
++			template := &types.CreateCubeSandboxReq{Annotations: map[string]string{key: "/tmp/old.manifest.json", "ordinary": "preserved"}}
++			request := &types.CreateCubeSandboxReq{Annotations: map[string]string{}}
++			if requested != "" {
++				request.Annotations[key] = requested
++			}
++			applyTemplateAnnotationsAndLabels(template, request)
++			if got := request.Annotations[key]; got != requested {
++				t.Fatalf("manifest inherited/overwritten: got %q want %q", got, requested)
++			}
++			if request.Annotations["ordinary"] != "preserved" {
++				t.Fatal("ordinary annotation lost")
++			}
++			if template.Annotations[key] != "/tmp/old.manifest.json" {
++				t.Fatal("template mutated")
++			}
++		})
++	}
++}
+diff --git a/CubeMaster/pkg/service/sandbox/util.go b/CubeMaster/pkg/service/sandbox/util.go
+--- a/CubeMaster/pkg/service/sandbox/util.go
++++ b/CubeMaster/pkg/service/sandbox/util.go
+@@ -907,7 +907,8 @@
+ 	out.Annotations[constants.CubeAnnotationsFSQos] = getFsQosAnnotation(req)
+ 	for k, v := range req.Annotations {
+ 
+-		if strings.HasPrefix(k, constants.CubeAnnotationsPrefix) ||
++		if k == constants.CubeAnnotationSnapshotLineageManifestURL ||
++			strings.HasPrefix(k, constants.CubeAnnotationsPrefix) ||
+ 			strings.HasPrefix(k, constants.CubeAnnotationsCloadPrefix) {
+ 			out.Annotations[k] = v
+ 		}
+diff --git a/CubeMaster/pkg/service/sandbox/util_test.go b/CubeMaster/pkg/service/sandbox/util_test.go
+--- a/CubeMaster/pkg/service/sandbox/util_test.go
++++ b/CubeMaster/pkg/service/sandbox/util_test.go
+@@ -287,3 +287,32 @@
+ 		t.Fatalf("expected cpu validation error to win, got %v", err)
+ 	}
+ }
++
++func TestLineageRestoreAnnotationForwarding(t *testing.T) {
++	ensureSandboxTestConfig(t)
++	const lineage = "cube.vm.snapshot.lineage_manifest_url"
++	req := &types.CreateCubeSandboxReq{Annotations: map[string]string{
++		lineage:                         "/tmp/lineage.manifest.json",
++		"cube.vm.unrelated":             "must-not-forward",
++		"team":                          "must-not-forward",
++		"cube.master.test_marker":       "preserved",
++		"cloud.tencent.com/test_marker": "preserved",
++	}}
++	out := &cubebox.RunCubeSandboxRequest{}
++	if err := checkAndGetAnnotation(req, out); err != nil {
++		t.Fatal(err)
++	}
++	if got := out.Annotations[lineage]; got != req.Annotations[lineage] {
++		t.Fatalf("lineage annotation lost: got %q", got)
++	}
++	for _, key := range []string{"cube.vm.unrelated", "team"} {
++		if _, ok := out.Annotations[key]; ok {
++			t.Fatalf("unrelated annotation promoted: %s", key)
++		}
++	}
++	for _, key := range []string{"cube.master.test_marker", "cloud.tencent.com/test_marker"} {
++		if out.Annotations[key] != "preserved" {
++			t.Fatalf("existing namespace behavior changed: %s", key)
++		}
++	}
++}
+diff --git a/CubeMaster/pkg/templatecenter/store.go b/CubeMaster/pkg/templatecenter/store.go
+--- a/CubeMaster/pkg/templatecenter/store.go
++++ b/CubeMaster/pkg/templatecenter/store.go
+@@ -2037,6 +2037,10 @@
+ 		reqInOut.Labels = make(map[string]string)
+ 	}
+ 	for k, v := range templateReq.Annotations {
++		// Preserve an explicit request manifest; never inherit a stale one.
++		if k == constants.CubeAnnotationSnapshotLineageManifestURL {
++			continue
++		}
+ 		if _, exists := reqInOut.Annotations[k]; !exists {
+ 			reqInOut.Annotations[k] = v
+ 		}
+diff --git a/CubeMaster/pkg/templatecenter/store_test.go b/CubeMaster/pkg/templatecenter/store_test.go
+--- a/CubeMaster/pkg/templatecenter/store_test.go
++++ b/CubeMaster/pkg/templatecenter/store_test.go
+@@ -972,3 +972,28 @@
+ 	require.NoError(t, syncCreateRedoImageJobAliasTx(&gorm.DB{}, "tpl-commit-origin", "new"),
+ 		"commit-origin templates with no CREATE/REDO jobs must still succeed")
+ }
++
++func TestLineageManifestIsRequestScoped(t *testing.T) {
++	const key = "cube.vm.snapshot.lineage_manifest_url"
++	for _, requested := range []string{"/tmp/new.manifest.json", ""} {
++		t.Run(requested, func(t *testing.T) {
++			template := &sandboxtypes.CreateCubeSandboxReq{Annotations: map[string]string{key: "/tmp/old.manifest.json", "ordinary": "preserved"}}
++			request := &sandboxtypes.CreateCubeSandboxReq{Annotations: map[string]string{}}
++			if requested != "" {
++				request.Annotations[key] = requested
++			}
++			if err := applyTemplateRequest(template, request); err != nil {
++				t.Fatal(err)
++			}
++			if got := request.Annotations[key]; got != requested {
++				t.Fatalf("manifest inherited/overwritten: got %q want %q", got, requested)
++			}
++			if request.Annotations["ordinary"] != "preserved" {
++				t.Fatal("ordinary annotation lost")
++			}
++			if template.Annotations[key] != "/tmp/old.manifest.json" {
++				t.Fatal("template mutated")
++			}
++		})
++	}
++}
+diff --git a/CubeShim/shim/src/sandbox/config.rs b/CubeShim/shim/src/sandbox/config.rs
+--- a/CubeShim/shim/src/sandbox/config.rs
++++ b/CubeShim/shim/src/sandbox/config.rs
+@@ -30,6 +30,10 @@
+ pub const ANNO_VM_OS_IMAGE: &str = "cube.vm.os-image.path";
+ pub const ANNO_SNAPSHOT_BASE: &str = "cube.vm.snapshot.base.path";
+ pub const ANNO_SNAPSHOT_MEMORY_VOL_URL: &str = "cube.vm.snapshot.memory_vol_url";
++/// Opt-in manifest for restoring guest RAM through the snapweave module.
++/// The path is host-local and must be readable by the cube shim/VMM.
++pub const ANNO_SNAPSHOT_LINEAGE_MANIFEST_URL: &str =
++    "cube.vm.snapshot.lineage_manifest_url";
+ pub const ANNO_APP_SNAPSHOT_CREATE: &str = "cube.appsnapshot.create";
+ pub const ANNO_APP_SNAPSHOT_RESTORE: &str = "cube.appsnapshot.restore";
+ /// Present on CoW pause/resume recreates. Guest virtiofs mounts are already
+@@ -60,6 +64,7 @@
+     pub os_image_path: String,
+     pub snapshot_base: String,
+     pub snapshot_memory_vol_url: Option<String>,
++    pub snapshot_lineage_manifest_url: Option<String>,
+     pub fs: Option<Fs>,
+     pub virtiofs: Vec<VirtioFs>,
+     pub vips: String,
+@@ -90,6 +95,7 @@
+             os_image_path: IMAGE_PATH.to_string(),
+             snapshot_base: String::new(),
+             snapshot_memory_vol_url: None,
++            snapshot_lineage_manifest_url: None,
+             fs: None,
+             virtiofs: Vec::new(),
+             vips: String::new(),
+@@ -170,6 +176,10 @@
+         );
+         let snapshot_memory_vol_url = anno
+             .get(ANNO_SNAPSHOT_MEMORY_VOL_URL)
++            .map(|x| x.trim().to_string())
++            .filter(|x| !x.is_empty());
++        let snapshot_lineage_manifest_url = anno
++            .get(ANNO_SNAPSHOT_LINEAGE_MANIFEST_URL)
+             .map(|x| x.trim().to_string())
+             .filter(|x| !x.is_empty());
+ 
+@@ -262,6 +272,7 @@
+             os_image_path,
+             snapshot_base,
+             snapshot_memory_vol_url,
++            snapshot_lineage_manifest_url,
+             fs,
+             virtiofs,
+             vips: cube_vips,
+diff --git a/CubeShim/shim/src/sandbox/sb.rs b/CubeShim/shim/src/sandbox/sb.rs
+--- a/CubeShim/shim/src/sandbox/sb.rs
++++ b/CubeShim/shim/src/sandbox/sb.rs
+@@ -968,6 +968,13 @@
+         pmems.extend(Utils::restore_pmems_config(&self.conf.pmem));
+         let vsock = Utils::gen_vsock_config(&self.id);
+ 
++        infof!(
++            self.log,
++            "restore config lineage present:{} value:{:?}",
++            self.conf.snapshot_lineage_manifest_url.is_some(),
++            self.conf.snapshot_lineage_manifest_url
++        );
++
+         let ch = self.ch.as_mut().unwrap().lock().await;
+         let config = RestoreConfig {
+             source_url: PathBuf::from(snapshot),
+@@ -977,6 +984,7 @@
+             pmem: Some(pmems),
+             vsock: Some(vsock),
+             memory_vol_url: restore_memory_vol_url,
++            lineage_manifest_url: self.conf.snapshot_lineage_manifest_url.clone(),
+             ivshmem: if enable_ivshmem {
+                 Some(Self::default_ivshmem_config(&self.id)?)
+             } else {
+diff --git a/CubeShim/shim/src/service/update_ext.rs b/CubeShim/shim/src/service/update_ext.rs
+--- a/CubeShim/shim/src/service/update_ext.rs
++++ b/CubeShim/shim/src/service/update_ext.rs
+@@ -74,6 +74,11 @@
+     /// from this path instead of source_url/<memory-ranges>.
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub memory_vol_url: Option<String>,
++
++    /// Optional experimental SnapWeave manifest used instead of the usual
++    /// one-file memory snapshot mapping during rollback restore.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub lineage_manifest_url: Option<String>,
+ }
+ 
+ impl From<RollbackRestoreConfig> for RestoreConfig {
+@@ -88,6 +93,7 @@
+             prefault: r.prefault,
+             dirty_log: r.dirty_log,
+             memory_vol_url: r.memory_vol_url,
++            lineage_manifest_url: r.lineage_manifest_url,
+             ivshmem: None,
+         }
+     }
+diff --git a/Cubelet/pkg/constants/const.go b/Cubelet/pkg/constants/const.go
+--- a/Cubelet/pkg/constants/const.go
++++ b/Cubelet/pkg/constants/const.go
+@@ -283,6 +283,7 @@
+ 
+ 	AnnotationVMSnapshotPath           = "cube.vm.snapshot.base.path"
+ 	AnnotationVMSnapshotMemoryVolURL   = "cube.vm.snapshot.memory_vol_url"
++	AnnotationVMSnapshotLineageManifestURL = "cube.vm.snapshot.lineage_manifest_url"
+ 	AnnotationPmemContainerPrefix      = "pmem-cntr"
+ 	AnnotationPmemLangPrefix           = "pmem-lang"
+ 	AnnotationPmemCubeBoxImageIDPrefix = "pmem-cubebox-image"
+diff --git a/Cubelet/services/cubebox/annotation.go b/Cubelet/services/cubebox/annotation.go
+--- a/Cubelet/services/cubebox/annotation.go
++++ b/Cubelet/services/cubebox/annotation.go
+@@ -68,6 +68,15 @@
+ 			runtimeAnno[constants.AnnotationsVMAgentPath] = path
+ 		}
+ 	}
++
++	// This is intentionally an opt-in host-side control annotation. Unlike
++	// executable/image paths it names a manifest that the shim/VMM opens at
++	// restore time, so do not require it to exist in the guest rootfs.
++	if manifest, ok := realReq.GetAnnotations()[constants.AnnotationVMSnapshotLineageManifestURL]; ok {
++		if manifest = strings.TrimSpace(manifest); manifest != "" {
++			runtimeAnno[constants.AnnotationVMSnapshotLineageManifestURL] = manifest
++		}
++	}
+ 	return append(tmpSpecs, oci.WithAnnotations(runtimeAnno))
+ }
+ 
+diff --git a/Cubelet/services/cubebox/cube_container_create.go b/Cubelet/services/cubebox/cube_container_create.go
+--- a/Cubelet/services/cubebox/cube_container_create.go
++++ b/Cubelet/services/cubebox/cube_container_create.go
+@@ -347,6 +347,25 @@
+ 			if ci.IsPod {
+ 				additionalOpt = append(additionalOpt, additionalSandboxOpt...)
+ 			}
++
++			// Keep host-side restore controls after all normal/container/plugin
++			// annotation options have been assembled.  Several of those options
++			// use oci.WithAnnotations, whose behavior may replace rather than
++			// merge the current annotation map.  If this control is appended
++			// earlier, the annotation can disappear before CubeShim reads the
++			// final OCI spec.
++			if ci.IsPod {
++				if manifest := strings.TrimSpace(realReq.GetAnnotations()[constants.AnnotationVMSnapshotLineageManifestURL]); manifest != "" {
++					additionalOpt = append(additionalOpt, func(optCtx context.Context, _ oci.Client, _ *containers.Container, s *specs.Spec) error {
++						if s.Annotations == nil {
++							s.Annotations = make(map[string]string)
++						}
++						s.Annotations[constants.AnnotationVMSnapshotLineageManifestURL] = manifest
++						log.G(optCtx).Infof("lineage final OCI annotation sandbox=%s container=%s present=%t", flowOpts.SandboxID, ci.ID, s.Annotations[constants.AnnotationVMSnapshotLineageManifestURL] != "")
++						return nil
++					})
++				}
++			}
+ 		} else {
+ 			containerLog.Errorf("create container oci spec failed.%s", err.Error())
+ 			return err
+@@ -578,6 +597,15 @@
+ 		if len(cntrReq.Annotations) == 0 {
+ 			cntrReq.Annotations = make(map[string]string)
+ 		}
++		// Discard snapshot-inherited controls before applying this request.
++		delete(cntrReq.Annotations, constants.AnnotationVMSnapshotLineageManifestURL)
++		// Preserve the host-side lineage restore control on the container
++		// config itself.  The final OCI spec is assembled from container
++		// annotations by genContainerAnnotationReq; keeping this value only in
++		// the top-level request is insufficient for the CubeShim restore path.
++		if manifest := strings.TrimSpace(realReq.GetAnnotations()[constants.AnnotationVMSnapshotLineageManifestURL]); manifest != "" {
++			cntrReq.Annotations[constants.AnnotationVMSnapshotLineageManifestURL] = manifest
++		}
+ 
+ 		if flowOpts.NetFile != nil {
+ 			cntrReq.Envs = append(cntrReq.Envs, &cubebox.KeyValue{
+diff --git a/Cubelet/services/cubebox/runc_container_op.go b/Cubelet/services/cubebox/runc_container_op.go
+--- a/Cubelet/services/cubebox/runc_container_op.go
++++ b/Cubelet/services/cubebox/runc_container_op.go
+@@ -8,6 +8,7 @@
+ 	"context"
+ 	"fmt"
+ 	"os"
++	"strings"
+ 	"time"
+ 
+ 	"github.com/containerd/containerd/api/types/runc/options"
+@@ -342,6 +343,21 @@
+ 	if propagation, ok := containerReq.Annotations[constants.AnnotationContaineRootfsPropagation]; ok {
+ 		opts = append(opts, WithRootfsPropagation(propagation))
+ 	}
++	// This runtime path also creates the OCI spec consumed by CubeShim. Keep
++	// the lineage control as the last annotation mutation so later options
++	// cannot drop it before containerd serializes config.json.
++	if ci.IsPod {
++		if manifest := strings.TrimSpace(flowOpts.ReqInfo.GetAnnotations()[constants.AnnotationVMSnapshotLineageManifestURL]); manifest != "" {
++			opts = append(opts, func(optCtx context.Context, _ oci.Client, _ *containers.Container, s *specs.Spec) error {
++				if s.Annotations == nil {
++					s.Annotations = make(map[string]string)
++				}
++				s.Annotations[constants.AnnotationVMSnapshotLineageManifestURL] = manifest
++				log.G(optCtx).Infof("lineage final OCI annotation runtime=runc container=%s present=%t", ci.ID, s.Annotations[constants.AnnotationVMSnapshotLineageManifestURL] != "")
++				return nil
++			})
++		}
++	}
+ 	var s specs.Spec
+ 	cOpts = append(cOpts,
+ 		containerd.WithSpec(&s, opts...),
+diff --git a/Cubelet/services/cubebox/service.go b/Cubelet/services/cubebox/service.go
+--- a/Cubelet/services/cubebox/service.go
++++ b/Cubelet/services/cubebox/service.go
+@@ -279,6 +279,23 @@
+ 		return rsp, nil
+ 	}
+ 	SetRunCubeSandboxRequestDefaultValue(req)
++	// The lineage manifest is consumed by CubeShim from the final OCI
++	// config.json, not from the top-level Cubelet request.  Copy it to every
++	// container config before either runtime path starts assembling its spec.
++	// Doing this at the service boundary also covers the non-engine runtime
++	// path and synthetic sandbox containers added later by addSandboxContainer.
++	if manifest := strings.TrimSpace(req.GetAnnotations()[constants.AnnotationVMSnapshotLineageManifestURL]); manifest != "" {
++		for _, c := range req.GetContainers() {
++			if c == nil {
++				continue
++			}
++			if c.Annotations == nil {
++				c.Annotations = make(map[string]string)
++			}
++			c.Annotations[constants.AnnotationVMSnapshotLineageManifestURL] = manifest
++		}
++		log.G(ctx).Infof("lineage manifest propagated to %d container configs", len(req.GetContainers()))
++	}
+ 
+ 	start := time.Now()
+ 	createInfo := &workflow.CreateContext{
+diff --git a/hypervisor/vmm/src/config.rs b/hypervisor/vmm/src/config.rs
+--- a/hypervisor/vmm/src/config.rs
++++ b/hypervisor/vmm/src/config.rs
+@@ -2123,6 +2123,12 @@
+     /// source_url/<SNAPSHOT_FILENAME>.
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub memory_vol_url: Option<String>,
++    /// Optional SnapWeave manifest. When set, restored RAM is a single
++    /// private mapping whose faults are resolved from the immutable source
++    /// files listed by this manifest. This is experimental and requires the
++    /// host `snapweave` kernel module.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub lineage_manifest_url: Option<String>,
+     /// Optional ivshmem shared memory device configuration.
+     /// When present, the VM will have an ivshmem device for host-guest communication.
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+@@ -2131,7 +2137,7 @@
+ 
+ impl RestoreConfig {
+     pub const SYNTAX: &'static str = "Restore from a VM snapshot. \
+-        \nRestore parameters \"source_url=<source_url>,prefault=on|off,memory_vol_url=<memory_vol_url>\" \
++        \nRestore parameters \"source_url=<source_url>,prefault=on|off,memory_vol_url=<memory_vol_url>,lineage_manifest_url=<path>\" \
+         \n`source_url` should be a valid URL (e.g file:///foo/bar or tcp://192.168.1.10/foo) \
+         \n`prefault` brings memory pages in when enabled (disabled by default) \
+         \n`memory_vol_url` optional existing memory blob path (for example /dev/vdb or file:///dev/vdb) \
+@@ -2141,7 +2147,8 @@
+         parser
+             .add("source_url")
+             .add("prefault")
+-            .add("memory_vol_url");
++            .add("memory_vol_url")
++            .add("lineage_manifest_url");
+         parser.parse(restore).map_err(Error::ParseRestore)?;
+ 
+         let source_url = parser
+@@ -2160,6 +2167,7 @@
+             .0;
+ 
+         let memory_vol_url = parser.get("memory_vol_url");
++        let lineage_manifest_url = parser.get("lineage_manifest_url");
+ 
+         Ok(RestoreConfig {
+             source_url,
+@@ -2171,6 +2179,7 @@
+             pmem: None,
+             dirty_log,
+             memory_vol_url,
++            lineage_manifest_url,
+             ivshmem: None,
+         })
+     }
+diff --git a/hypervisor/vmm/src/lib.rs b/hypervisor/vmm/src/lib.rs
+--- a/hypervisor/vmm/src/lib.rs
++++ b/hypervisor/vmm/src/lib.rs
+@@ -796,6 +796,7 @@
+             self.sandbox_id.clone(),
+             self.vcpu_started.clone(),
+             restore_cfg.memory_vol_url.as_deref(),
++            restore_cfg.lineage_manifest_url.as_deref(),
+         )?;
+ 
+         // Now we can restore the rest of the VM.
+@@ -1345,6 +1346,8 @@
+             Some(&vm_migration_config.memory_manager_data),
+             existing_memory_files,
+             None,
++            None,
++            false,
+             #[cfg(target_arch = "x86_64")]
+             None,
+         )
+diff --git a/hypervisor/vmm/src/linked_snapshot.rs b/hypervisor/vmm/src/linked_snapshot.rs
+new file mode 100644
+--- /dev/null
++++ b/hypervisor/vmm/src/linked_snapshot.rs
+@@ -0,0 +1,167 @@
++// SPDX-License-Identifier: Apache-2.0
++//! Experimental fixed-base + eager private-diff restore control.
++//! CHDIFF01 layout follows the public Cloud Hypervisor #9068/#9115 design.
++use crate::GuestRegionMmap;
++use serde::Deserialize;
++use std::convert::TryInto;
++use std::fs::File;
++use std::io::{self, Read};
++use std::os::unix::fs::FileExt;
++use std::path::PathBuf;
++use std::sync::Arc;
++use vm_memory::bitmap::AtomicBitmap;
++use vm_memory::guest_memory::FileOffset;
++use vm_memory::{GuestAddress, GuestRegionMmap as Region, MmapRegion};
++
++#[derive(Clone, Debug, Deserialize)]
++pub struct LinkedSnapshot {
++    pub base_path: PathBuf,
++    pub diff_path: PathBuf,
++    pub regions: Vec<PackedRegion>,
++}
++
++#[derive(Clone, Debug, Deserialize)]
++pub struct PackedRegion {
++    gpa: u64,
++    length: u64,
++    file_offset: u64,
++}
++
++fn invalid(message: &str) -> io::Error {
++    io::Error::new(io::ErrorKind::InvalidData, message)
++}
++
++fn end(start: u64, length: u64) -> io::Result<u64> {
++    start.checked_add(length).ok_or_else(|| invalid("linked snapshot range overflow"))
++}
++
++pub fn create_region(spec: &LinkedSnapshot, gpa: u64, size: usize, prefault: bool)
++    -> io::Result<Arc<GuestRegionMmap>>
++{
++    if !spec.base_path.is_absolute() || !spec.diff_path.is_absolute() {
++        return Err(invalid("linked snapshot paths must be absolute"));
++    }
++    let base = File::open(&spec.base_path)?;
++    let base_meta = base.metadata()?;
++    if !base_meta.is_file() { return Err(invalid("base is not a regular file")); }
++    let mut previous_end = 0;
++    for r in &spec.regions {
++        if r.length == 0 || (r.gpa | r.length | r.file_offset) % 4096 != 0
++            || r.gpa < previous_end || end(r.file_offset, r.length)? > base_meta.len()
++        { return Err(invalid("invalid packed base layout")); }
++        previous_end = end(r.gpa, r.length)?;
++    }
++    let layout = spec.regions.iter().find(|r| r.gpa == gpa && r.length == size as u64)
++        .ok_or_else(|| invalid("linked snapshot region does not match Guest RAM"))?;
++    let mut diff = File::open(&spec.diff_path)?;
++    let metadata = diff.metadata()?;
++    if !metadata.is_file() || metadata.len() < 16 {
++        return Err(invalid("invalid diff file"));
++    }
++    let mut header = [0u8; 16];
++    diff.read_exact(&mut header)?;
++    if &header[..8] != b"CHDIFF01" { return Err(invalid("invalid diff magic")); }
++    let count = u64::from_le_bytes(header[8..].try_into().unwrap());
++    if count > (metadata.len() - 16) / 16 {
++        return Err(invalid("diff table exceeds file size"));
++    }
++    let table_end = end(16, count.checked_mul(16).ok_or_else(|| invalid("table overflow"))?)?;
++    let mut entries = Vec::new();
++    let mut data_offset = table_end;
++    let mut last_end = 0;
++    for _ in 0..count {
++        let mut entry = [0u8; 16];
++        diff.read_exact(&mut entry)?;
++        let address = u64::from_le_bytes(entry[..8].try_into().unwrap());
++        let length = u64::from_le_bytes(entry[8..].try_into().unwrap());
++        let limit = end(address, length)?;
++        if length == 0 || (address | length) % 4096 != 0 || address < last_end
++            || !spec.regions.iter().any(|r| address >= r.gpa
++                && r.gpa.checked_add(r.length).map_or(false, |e| limit <= e))
++        { return Err(invalid("diff ranges overlap or lie outside Guest RAM")); }
++        entries.push((address, length, data_offset));
++        data_offset = end(data_offset, length)?;
++        last_end = limit;
++    }
++    if data_offset != metadata.len() {
++        return Err(invalid("diff length does not equal header plus table plus data"));
++    }
++    let mut flags = libc::MAP_PRIVATE | libc::MAP_NORESERVE;
++    if prefault { flags |= libc::MAP_POPULATE; }
++    let map = MmapRegion::<AtomicBitmap>::build(
++        Some(FileOffset::new(base, layout.file_offset)), size,
++        libc::PROT_READ | libc::PROT_WRITE, flags,
++    ).map_err(|e| invalid(&format!("base mmap failed: {e}")))?;
++    let mut copied = 0;
++    for (address, length, offset) in entries {
++        if address < gpa || address >= end(gpa, size as u64)? { continue; }
++        let local = address - gpa;
++        if end(local, length)? > size as u64 { return Err(invalid("diff exceeds region")); }
++        // Fresh private mapping, not registered with KVM or shared with another
++        // thread yet. Kernel writes trigger ordinary private CoW, including zeros.
++        let destination = unsafe {
++            std::slice::from_raw_parts_mut(map.as_ptr().add(local as usize), length as usize)
++        };
++        diff.read_exact_at(destination, offset)?;
++        copied += length;
++    }
++    log::info!("LinkedSnapshot eager restore gpa={:#x} bytes={} private_diff_bytes={} base={}",
++               gpa, size, copied, spec.base_path.display());
++    let region: GuestRegionMmap = Region::new(map, GuestAddress(gpa))
++        .map_err(|e| invalid(&format!("Guest region failed: {e}")))?;
++    Ok(Arc::new(region))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::io::Write;
++    use std::time::{SystemTime, UNIX_EPOCH};
++    use vm_memory::{Bytes, MemoryRegionAddress};
++
++    #[test]
++    fn eager_diff_preserves_zero_pages_gpa_holes_and_private_writes() {
++        let dir = std::env::temp_dir().join(format!("linked-restore-{}-{}",
++            std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
++        std::fs::create_dir(&dir).unwrap();
++        let base = dir.join("base");
++        let diff = dir.join("diff");
++        let original: Vec<u8> = [0x11, 0x22, 0x33, 0x44].iter()
++            .flat_map(|value| vec![*value; 4096]).collect();
++        std::fs::write(&base, &original).unwrap();
++        let mut file = File::create(&diff).unwrap();
++        file.write_all(b"CHDIFF01").unwrap();
++        file.write_all(&2u64.to_le_bytes()).unwrap();
++        for (gpa, length) in [(4096u64, 4096u64), (20480, 4096)] {
++            file.write_all(&gpa.to_le_bytes()).unwrap();
++            file.write_all(&length.to_le_bytes()).unwrap();
++        }
++        file.write_all(&vec![0; 4096]).unwrap();
++        file.write_all(&vec![0x99; 4096]).unwrap();
++        drop(file);
++        let spec = LinkedSnapshot { base_path: base.clone(), diff_path: diff.clone(),
++            regions: vec![PackedRegion { gpa: 0, length: 8192, file_offset: 0 },
++                          PackedRegion { gpa: 16384, length: 8192, file_offset: 8192 }] };
++        let low = create_region(&spec, 0, 8192, false).unwrap();
++        let high = create_region(&spec, 16384, 8192, false).unwrap();
++        let sibling = create_region(&spec, 0, 8192, false).unwrap();
++        let mut bytes = vec![0; 8192];
++        low.read_slice(&mut bytes, MemoryRegionAddress(0)).unwrap();
++        assert_eq!(bytes[..4096], vec![0x11; 4096]);
++        assert_eq!(bytes[4096..], vec![0; 4096]);
++        high.read_slice(&mut bytes, MemoryRegionAddress(0)).unwrap();
++        assert_eq!(bytes[..4096], vec![0x33; 4096]);
++        assert_eq!(bytes[4096..], vec![0x99; 4096]);
++        low.write_slice(&[0x77], MemoryRegionAddress(0)).unwrap();
++        sibling.read_slice(&mut bytes[..1], MemoryRegionAddress(0)).unwrap();
++        assert_eq!(bytes[0], 0x11);
++        assert_eq!(std::fs::read(&base).unwrap(), original);
++        std::fs::OpenOptions::new().append(true).open(&diff).unwrap()
++            .write_all(&[0]).unwrap();
++        assert!(create_region(&spec, 0, 8192, false).is_err());
++        drop((low, high, sibling));
++        std::fs::remove_file(base).unwrap();
++        std::fs::remove_file(diff).unwrap();
++        std::fs::remove_dir(dir).unwrap();
++    }
++}
+diff --git a/hypervisor/vmm/src/memory_manager.rs b/hypervisor/vmm/src/memory_manager.rs
+--- a/hypervisor/vmm/src/memory_manager.rs
++++ b/hypervisor/vmm/src/memory_manager.rs
+@@ -33,8 +33,8 @@
+ use std::collections::HashMap;
+ use std::convert::TryInto;
+ use std::ffi;
+-use std::fs::{File, OpenOptions};
+-use std::io::{self, Seek, SeekFrom};
++use std::fs::{self, File, OpenOptions};
++use std::io::{self, Read, Seek, SeekFrom};
+ use std::ops::Deref;
+ use std::os::fd::AsFd;
+ use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
+@@ -65,6 +65,413 @@
+ const DEFAULT_MEMORY_ZONE: &str = "mem0";
+ 
+ const SNAPSHOT_FILENAME: &str = "memory-ranges";
++const LINEAGE_RAM_DEVICE: &str = "/dev/snapweave";
++const LINEAGE_BATCH_DEVICE: &str = "/dev/lineage_batch_mmap";
++// code/host-multivma-ra/lineage_batch_mmap.h; native 64-bit experimental ABI.
++const LINEAGE_BATCH_MMAP: libc::c_ulong = (3 << 30) | (80 << 16) | (0x4c << 8) | 0x40;
++
++#[repr(C)]
++struct LineageBatchSource {
++    fd: i32,
++    reserved: u32,
++}
++
++#[repr(C)]
++struct LineageBatchRun {
++    offset: u64,
++    length: u64,
++    file_offset: u64,
++    source: u32,
++    reserved: u32,
++}
++
++#[repr(C)]
++struct LineageBatchMmap {
++    version: u32,
++    nr_sources: u32,
++    nr_runs: u32,
++    flags: u32,
++    sources: u64,
++    runs: u64,
++    base: u64,
++    length: u64,
++    mapped_runs: u64,
++    validate_ns: u64,
++    lock_wait_ns: u64,
++    map_ns: u64,
++}
++
++#[path = "linked_snapshot.rs"]
++mod linked_snapshot;
++
++// Keep this ABI in sync with snapweave/snapweave_uapi.h.  It lives here
++// rather than in Cube's public API because this is deliberately an
++// experimental VMM-only restore path.
++const LINEAGE_RAM_IOC_MAGIC: libc::c_ulong = 0xc7;
++const LINEAGE_RAM_IOC_SET_SIZE: libc::c_ulong = (1 << 30) | (8 << 16) | (LINEAGE_RAM_IOC_MAGIC << 8) | 0x01;
++const LINEAGE_RAM_IOC_ADD_SOURCE: libc::c_ulong = (3 << 30) | (8 << 16) | (LINEAGE_RAM_IOC_MAGIC << 8) | 0x02;
++const LINEAGE_RAM_IOC_ADD_EXTENTS_BATCH: libc::c_ulong = (1 << 30) | (16 << 16) | (LINEAGE_RAM_IOC_MAGIC << 8) | 0x06;
++const LINEAGE_RAM_IOC_SET_DEFAULT: libc::c_ulong = (1 << 30) | (16 << 16) | (LINEAGE_RAM_IOC_MAGIC << 8) | 0x05;
++const LINEAGE_RAM_IOC_SEAL: libc::c_ulong = (LINEAGE_RAM_IOC_MAGIC << 8) | 0x04;
++const LINEAGE_RAM_IOC_LOAD_INDEX: libc::c_ulong = (1 << 30) | (32 << 16) | (LINEAGE_RAM_IOC_MAGIC << 8) | 0x07;
++const LINEAGE_RAM_IOC_ACQUIRE_LAYOUT: libc::c_ulong = (3 << 30) | (64 << 16) | (LINEAGE_RAM_IOC_MAGIC << 8) | 0x08;
++
++#[repr(C)]
++struct LineageRamLayout {
++    bytes: u64,
++    sources: u64,
++    default_source_offset: u64,
++    index_bytes: u64,
++    index_fd: i32,
++    nr_sources: u32,
++    count: u32,
++    layout: u32,
++    default_source: u32,
++    flags: u32,
++    version: u32,
++    reserved: u32,
++}
++
++#[repr(C)]
++struct LineageRamIndex {
++    data: u64,
++    bytes: u64,
++    count: u32,
++    layout: u32,
++    version: u32,
++    reserved: u32,
++}
++
++#[derive(Clone, Debug, Deserialize)]
++struct LineageManifestIndex {
++    format: String,
++    layout: String,
++    count: u32,
++    #[serde(default)]
++    data_hex: Option<String>,
++    #[serde(default)]
++    path: Option<PathBuf>,
++    #[serde(default)]
++    bytes: Option<u64>,
++}
++
++impl LineageManifestIndex {
++    fn version(&self) -> Result<u32, Error> {
++        match self.format.as_str() {
++            "lineage-index/v1" | "lineage-index-file/v1" => Ok(1),
++            "lineage-index/v2" | "lineage-index-file/v2" => Ok(2),
++            _ => Err(Error::Restore(MigratableError::Restore(anyhow!("unknown SnapWeave index format")))),
++        }
++    }
++
++    fn decode(&self) -> Result<(u32, Vec<u8>), Error> {
++        let invalid = || Error::Restore(MigratableError::Restore(anyhow!("invalid offline SnapWeave index")));
++        let layout = match self.layout.as_str() {
++            "array" => 0,
++            "tree" => 1,
++            _ => return Err(invalid()),
++        };
++        if self.count > 262144 {
++            return Err(invalid());
++        }
++        let keys = if layout == 0 { self.count as usize } else { ((self.count as usize + 2) / 3) * 3 };
++        let expected = keys * if self.version()? == 2 { 20 } else { 32 };
++        if self.format.starts_with("lineage-index-file/") {
++            if self.data_hex.is_some() || self.bytes != Some(expected as u64) { return Err(invalid()); }
++            let path = self.path.as_ref().ok_or_else(&invalid)?;
++            if !path.is_absolute() { return Err(invalid()); }
++            let file = File::open(path).map_err(Error::SnapshotOpen)?;
++            let metadata = file.metadata().map_err(Error::SnapshotOpen)?;
++            if !metadata.is_file() || metadata.len() != expected as u64 { return Err(invalid()); }
++            let mut data = Vec::with_capacity(expected);
++            file.take(expected as u64 + 1).read_to_end(&mut data).map_err(Error::SnapshotOpen)?;
++            if data.len() != expected { return Err(invalid()); }
++            return Ok((layout, data));
++        }
++        if self.path.is_some() || self.bytes.is_some() { return Err(invalid()); }
++        let hex = self.data_hex.as_ref().ok_or_else(&invalid)?;
++        if hex.len() != expected * 2 { return Err(invalid()); }
++        let digit = |b: u8| -> Option<u8> {
++            match b { b'0'..=b'9' => Some(b-b'0'), b'a'..=b'f' => Some(b-b'a'+10),
++                      b'A'..=b'F' => Some(b-b'A'+10), _ => None }
++        };
++        let mut data = Vec::with_capacity(expected);
++        for pair in hex.as_bytes().chunks_exact(2) {
++            data.push((digit(pair[0]).ok_or_else(&invalid)? << 4) | digit(pair[1]).ok_or_else(&invalid)?);
++        }
++        Ok((layout, data))
++    }
++}
++
++#[repr(C)]
++struct LineageRamSize {
++    bytes: u64,
++}
++
++#[repr(C)]
++struct LineageRamSource {
++    fd: i32,
++    source_id: u32,
++}
++
++#[repr(C)]
++struct LineageRamExtent {
++    gpa_offset: u64,
++    bytes: u64,
++    source_offset: u64,
++    source_id: u32,
++    reserved: u32,
++}
++
++#[repr(C)]
++struct LineageRamExtentBatch {
++    extents: *const LineageRamExtent,
++    count: u32,
++    reserved: u32,
++}
++
++#[repr(C)]
++struct LineageRamDefault {
++    source_id: u32,
++    reserved: u32,
++    source_offset: u64,
++}
++
++#[derive(Clone, Debug, Deserialize)]
++pub struct LineageManifest {
++    /// Opt-in kernel sharing of sealed file-backed layouts. Unsupported
++    /// modules fail explicitly; legacy fixed-VMA setup remains the default.
++    #[serde(default)]
++    cache_layout: bool,
++    /// Experimental fixed-base/eager-diff control; does not use /dev/snapweave.
++    #[serde(default)]
++    linked_snapshot: Option<linked_snapshot::LinkedSnapshot>,
++    /// Opt in to real file-backed run VMAs (normal Linux rmap). The legacy
++    /// device remains the default solely for historical experiment replay.
++    #[serde(default)]
++    native_runs: bool,
++    /// Explicit bulk ordinary-file mmap. No silent fallback on older kernels.
++    #[serde(default)]
++    native_runs_batch: bool,
++    /// Experiment-only demand paging: disable mmap readahead for every RAM run.
++    #[serde(default)]
++    native_runs_random: bool,
++    /// Optional experiment-only phase output; written after mapping setup timing.
++    #[serde(default)]
++    mapping_metrics_path: Option<PathBuf>,
++    sources: Vec<LineageManifestSource>,
++    #[serde(default)]
++    extents: Vec<LineageManifestExtent>,
++    #[serde(default)]
++    default: Option<LineageManifestDefault>,
++    #[serde(default)]
++    overlays: Vec<LineageManifestExtent>,
++    /// Snapshot memory files are packed in saved-region order.  A GPA hole
++    /// (for example the x86 MMIO gap) therefore needs a per-region default
++    /// source offset instead of one global `source_offset + gpa` rule.
++    #[serde(default)]
++    regions: Vec<LineageManifestRegion>,
++}
++
++#[derive(Clone, Debug, Deserialize)]
++struct LineageManifestSource {
++    path: PathBuf,
++}
++
++#[derive(Clone, Debug, Deserialize)]
++struct LineageManifestExtent {
++    /// Guest physical address, not an offset in a snapshot file.
++    gpa: u64,
++    length: u64,
++    source: u32,
++    source_offset: u64,
++}
++
++#[derive(Clone, Debug, Deserialize)]
++struct LineageManifestDefault {
++    source: u32,
++    source_offset: u64,
++}
++
++#[derive(Clone, Debug, Deserialize)]
++struct LineageManifestRegion {
++    /// Guest physical start of one saved RAM region.
++    gpa: u64,
++    length: u64,
++    default: LineageManifestDefault,
++    #[serde(default)]
++    lookup_index: Option<LineageManifestIndex>,
++    /// Complete, already coalesced affine runs for the ordinary mmap backend.
++    #[serde(default)]
++    native_run_index: Option<LineageManifestIndex>,
++}
++
++impl LineageManifest {
++    fn load(path_or_url: &str) -> Result<(Option<Self>, bool), Error> {
++        #[derive(Deserialize)]
++        #[serde(deny_unknown_fields)]
++        struct VanillaRestoreOptions {
++            snapshot_madv_random: bool,
++        }
++
++        let path = memory_blob_to_path(path_or_url).map_err(Error::Restore)?;
++        let bytes = fs::read(&path).map_err(Error::SnapshotOpen)?;
++        // Keep the direct snapshot mapping path while carrying the probe option
++        // over the existing restore descriptor channel.
++        if let Ok(options) = serde_json::from_slice::<VanillaRestoreOptions>(&bytes) {
++            return Ok((None, options.snapshot_madv_random));
++        }
++        let mut manifest: Self = serde_json::from_slice(&bytes).map_err(|err| {
++            Error::Restore(MigratableError::Restore(anyhow!(
++                "failed to parse SnapWeave manifest {}: {}",
++                path.display(),
++                err
++            )))
++        })?;
++        let base = path.parent().unwrap_or_else(|| std::path::Path::new("."));
++        for region in &mut manifest.regions {
++            for index in [&mut region.lookup_index, &mut region.native_run_index].into_iter().flatten() {
++                if let Some(index_path) = &mut index.path {
++                    if index_path.is_relative() { *index_path = base.join(&*index_path); }
++                }
++            }
++        }
++        Ok((Some(manifest), false))
++    }
++
++    fn region_mapping(
++        &self,
++        gpa: u64,
++        size: u64,
++    ) -> Result<(Option<LineageManifestDefault>, Vec<LineageManifestExtent>), Error> {
++        let end = gpa.checked_add(size).ok_or_else(|| {
++            Error::Restore(MigratableError::Restore(anyhow!("SnapWeave region overflows GPA")))
++        })?;
++        let region = if self.regions.is_empty() {
++            None
++        } else {
++            Some(
++                self.regions
++                    .iter()
++                    .find(|region| region.gpa == gpa && region.length == size)
++                    .ok_or_else(|| {
++                        Error::Restore(MigratableError::Restore(anyhow!(
++                            "SnapWeave manifest has no region mapping for GPA 0x{:x} size 0x{:x}",
++                            gpa, size
++                        )))
++                    })?,
++            )
++        };
++        let uses_sparse_mapping = self.default.is_some() || region.is_some();
++        let source_extents = if uses_sparse_mapping {
++            &self.overlays
++        } else {
++            &self.extents
++        };
++        let mut selected: Vec<_> = source_extents
++            .iter()
++            .filter_map(|extent| {
++                let extent_end = extent.gpa.checked_add(extent.length)?;
++                let start = extent.gpa.max(gpa);
++                let end_here = extent_end.min(end);
++                (start < end_here).then_some(LineageManifestExtent {
++                    gpa: start - gpa,
++                    length: end_here - start,
++                    source: extent.source,
++                    source_offset: extent
++                        .source_offset
++                        .checked_add(start - extent.gpa)?,
++                })
++            })
++            .collect();
++        selected.sort_by_key(|extent| extent.gpa);
++
++        if uses_sparse_mapping {
++            let default = if let Some(region) = region {
++                LineageManifestDefault {
++                    source: region.default.source,
++                    source_offset: region
++                        .default
++                        .source_offset
++                        .checked_add(gpa - region.gpa)
++                        .ok_or_else(|| {
++                            Error::Restore(MigratableError::Restore(anyhow!(
++                                "SnapWeave region default source offset overflow"
++                            )))
++                        })?,
++                }
++            } else {
++                let default = self.default.as_ref().ok_or_else(|| {
++                    Error::Restore(MigratableError::Restore(anyhow!(
++                        "SnapWeave sparse mapping has no default"
++                    )))
++                })?;
++                LineageManifestDefault {
++                    source: default.source,
++                    source_offset: default.source_offset.checked_add(gpa).ok_or_else(|| {
++                        Error::Restore(MigratableError::Restore(anyhow!(
++                            "SnapWeave default source offset overflow"
++                        )))
++                    })?,
++                }
++            };
++            let mut previous_end = 0;
++            for extent in &selected {
++                if extent.gpa < previous_end
++                    || extent.length == 0
++                    || extent.gpa % 4096 != 0
++                    || extent.length % 4096 != 0
++                    || extent.source_offset % 4096 != 0
++                    || self.sources.get(extent.source as usize).is_none()
++                {
++                    return Err(Error::Restore(MigratableError::Restore(anyhow!(
++                        "SnapWeave overlay is invalid or overlapping at GPA 0x{:x}",
++                        gpa
++                    ))));
++                }
++                previous_end = extent.gpa.checked_add(extent.length).ok_or_else(|| {
++                    Error::Restore(MigratableError::Restore(anyhow!(
++                        "SnapWeave overlay overflow"
++                    )))
++                })?;
++            }
++            if default.source as usize >= self.sources.len()
++                || default.source_offset % 4096 != 0
++            {
++                return Err(Error::Restore(MigratableError::Restore(anyhow!(
++                    "SnapWeave default mapping is invalid"
++                ))));
++            }
++            return Ok((Some(default), selected));
++        }
++
++        let mut cursor: u64 = 0;
++        for extent in &selected {
++            if extent.gpa != cursor
++                || extent.length == 0
++                || extent.gpa % 4096 != 0
++                || extent.length % 4096 != 0
++                || extent.source_offset % 4096 != 0
++                || self.sources.get(extent.source as usize).is_none()
++            {
++                return Err(Error::Restore(MigratableError::Restore(anyhow!(
++                    "SnapWeave manifest does not exactly, page-alignedly cover restored RAM at GPA 0x{:x}",
++                    gpa
++                ))));
++            }
++            cursor = cursor.checked_add(extent.length).ok_or_else(|| {
++                Error::Restore(MigratableError::Restore(anyhow!("SnapWeave extent overflow")))
++            })?;
++        }
++        if cursor != size {
++            return Err(Error::Restore(MigratableError::Restore(anyhow!(
++                "SnapWeave manifest covers {} bytes of a {} byte restored RAM region at GPA 0x{:x}",
++                cursor, size, gpa
++            ))));
++        }
++        Ok((None, selected))
++    }
++}
+ 
+ struct MemorySnapshotFile {
+     path: PathBuf,
+@@ -696,6 +1103,8 @@
+         prefault: Option<bool>,
+         mut existing_memory_files: HashMap<u32, File>,
+         saved_file: Option<File>,
++        lineage_manifest: Option<&LineageManifest>,
++        snapshot_madv_random: bool,
+         thp: bool,
+     ) -> Result<(Vec<Arc<GuestRegionMmap>>, MemoryZones), Error> {
+         let mut memory_regions = Vec::new();
+@@ -721,24 +1130,53 @@
+                             offset += range.length;
+                         }
+                     }
+-                    let region = MemoryManager::create_ram_region(
+-                        &zone_config.file,
+-                        guest_ram_mapping.file_offset,
+-                        GuestAddress(guest_ram_mapping.gpa),
+-                        guest_ram_mapping.size as usize,
+-                        match prefault {
+-                            Some(pf) => pf,
+-                            None => zone_config.prefault,
+-                        },
+-                        zone_config.shared,
+-                        zone_config.hugepages,
+-                        zone_config.hugepage_size,
+-                        zone_config.host_numa_node,
+-                        existing_memory_files.remove(&guest_ram_mapping.slot),
+-                        file,
+-                        offset,
+-                        thp,
+-                    )?;
++                    if snapshot_madv_random && file.is_none() {
++                        return Err(Error::Restore(MigratableError::Restore(anyhow!(
++                            "snapshot MADV_RANDOM requires a snapshot-file mapping for each RAM region"
++                        ))));
++                    }
++                    let region = if let Some(manifest) = lineage_manifest {
++                        Self::create_snapweave_region(
++                            manifest,
++                            GuestAddress(guest_ram_mapping.gpa),
++                            guest_ram_mapping.size as usize,
++                            prefault.unwrap_or(zone_config.prefault),
++                        )?
++                    } else {
++                        MemoryManager::create_ram_region(
++                            &zone_config.file,
++                            guest_ram_mapping.file_offset,
++                            GuestAddress(guest_ram_mapping.gpa),
++                            guest_ram_mapping.size as usize,
++                            match prefault {
++                                Some(pf) => pf,
++                                None => zone_config.prefault,
++                            },
++                            zone_config.shared,
++                            zone_config.hugepages,
++                            zone_config.hugepage_size,
++                            zone_config.host_numa_node,
++                            existing_memory_files.remove(&guest_ram_mapping.slot),
++                            file,
++                            offset,
++                            thp,
++                        )?
++                    };
++                    if snapshot_madv_random {
++                        let ret = unsafe {
++                            libc::madvise(
++                                region.as_ptr().cast(),
++                                guest_ram_mapping.size as usize,
++                                libc::MADV_RANDOM,
++                            )
++                        };
++                        if ret != 0 {
++                            return Err(Error::Restore(MigratableError::Restore(anyhow!(
++                                "snapshot MADV_RANDOM failed: {}",
++                                io::Error::last_os_error()
++                            ))));
++                        }
++                    }
+                     memory_regions.push(Arc::clone(&region));
+                     if let Some(memory_zone) = memory_zones.get_mut(&guest_ram_mapping.zone_id) {
+                         if guest_ram_mapping.virtio_mem {
+@@ -1039,6 +1477,8 @@
+         restore_data: Option<&MemoryManagerSnapshotData>,
+         existing_memory_files: Option<HashMap<u32, File>>,
+         snap_file: Option<File>,
++        lineage_manifest: Option<&LineageManifest>,
++        snapshot_madv_random: bool,
+         #[cfg(target_arch = "x86_64")] sgx_epc_config: Option<Vec<SgxEpcConfig>>,
+     ) -> Result<Arc<Mutex<MemoryManager>>, Error> {
+         trace_scoped!("MemoryManager::new");
+@@ -1077,6 +1517,8 @@
+                 prefault,
+                 existing_memory_files.unwrap_or_default(),
+                 snap_file,
++                lineage_manifest,
++                snapshot_madv_random,
+                 config.thp,
+             )?;
+             let guest_memory =
+@@ -1331,14 +1773,29 @@
+         prefault: bool,
+         phys_bits: u8,
+         memory_vol_url: Option<&str>,
++        lineage_manifest_url: Option<&str>,
+     ) -> Result<Arc<Mutex<MemoryManager>>, Error> {
+         if let Some(source_url) = source_url {
+             let memory_file_target =
+                 MemorySnapshotFile::from_snapshot_url(source_url, memory_vol_url)
+                     .map_err(Error::Restore)?;
+ 
++            let (lineage_manifest, snapshot_madv_random) = lineage_manifest_url
++                .map(LineageManifest::load)
++                .transpose()?
++                .unwrap_or_default();
+             let fast_restore = Self::support_fast_restore_check(config);
+-            let memory_file = if fast_restore {
++            if snapshot_madv_random && (!fast_restore || prefault) {
++                return Err(Error::Restore(MigratableError::Restore(anyhow!(
++                    "snapshot MADV_RANDOM requires fast restore without prefault"
++                ))));
++            }
++            if lineage_manifest.is_some() && !fast_restore {
++                return Err(Error::Restore(MigratableError::Restore(anyhow!(
++                    "SnapWeave restore currently supports only non-shared, non-hotplug memory"
++                ))));
++            }
++            let memory_file = if fast_restore && lineage_manifest.is_none() {
+                 info!("restore non-shared map, speed up restore by share map memory file");
+                 Some(
+                     memory_file_target
+@@ -1363,11 +1820,13 @@
+                 Some(&mem_snapshot),
+                 None,
+                 memory_file,
++                lineage_manifest.as_ref(),
++                snapshot_madv_random,
+                 #[cfg(target_arch = "x86_64")]
+                 None,
+             )?;
+ 
+-            if !fast_restore {
++            if !fast_restore && lineage_manifest.is_none() {
+                 info!("restore shared map, fall back to slow restore");
+                 mm.lock()
+                     .unwrap()
+@@ -1592,6 +2051,572 @@
+                 .map_err(Error::ApplyNumaPolicy)?;
+         }
+ 
++        Ok(Arc::new(region))
++    }
++
++    /// Create a contiguous MAP_PRIVATE guest-RAM VMA whose page faults are
++    /// resolved by the SnapWeave kernel module from the manifest's immutable
++    /// source files. The returned PTEs reference the source files' page-cache
++    /// folios directly; a guest write follows ordinary private-CoW semantics.
++    fn create_snapweave_region(
++        manifest: &LineageManifest,
++        start_addr: GuestAddress,
++        size: usize,
++        prefault: bool,
++    ) -> Result<Arc<GuestRegionMmap>, Error> {
++        let started = std::time::Instant::now();
++        let result = Self::create_snapweave_region_inner(manifest, start_addr, size, prefault);
++        let setup_ns = started.elapsed().as_nanos();
++        if let Some(path) = &manifest.mapping_metrics_path {
++            if !path.is_absolute() || manifest.regions.len() != 1 {
++                return Err(Error::Restore(MigratableError::Restore(anyhow!(
++                    "mapping_metrics_path requires an absolute path and exactly one RAM region"
++                ))));
++            }
++            let payload = serde_json::json!({"format": "mapping-setup/v1",
++                "native_runs": manifest.native_runs, "native_runs_batch": manifest.native_runs_batch,
++                "gpa": start_addr.raw_value(),
++                "bytes": size, "setup_ns": setup_ns, "success": result.is_ok(),
++                "offline_native_runs": manifest.regions.iter().any(|r| r.native_run_index.is_some()),
++                "shared_layout_requested": manifest.cache_layout});
++            // Opt-in only. Never overwrite a previous trial's measurements.
++            let mut file = OpenOptions::new().write(true).create_new(true).open(path)
++                .map_err(Error::SnapshotOpen)?;
++            use std::io::Write;
++            file.write_all(payload.to_string().as_bytes()).map_err(Error::SnapshotOpen)?;
++        }
++        result
++    }
++
++    fn acquire_lineage_layout(
++        device: &File,
++        manifest: &LineageManifest,
++        region: &LineageManifestRegion,
++        size: usize,
++    ) -> Result<(), Error> {
++        let invalid = || Error::Restore(MigratableError::Restore(anyhow!(
++            "cache_layout requires a file-backed offline index and 1..64 sources"
++        )));
++        let index = region.lookup_index.as_ref().ok_or_else(&invalid)?;
++        let layout = match index.layout.as_str() {
++            "array" => 0,
++            "tree" => 1,
++            _ => return Err(invalid()),
++        };
++        if index.count > 262144 || !index.format.starts_with("lineage-index-file/")
++            || index.data_hex.is_some() || manifest.sources.is_empty() || manifest.sources.len() > 64 {
++            return Err(invalid());
++        }
++        let keys = if layout == 0 { index.count as u64 } else { ((index.count as u64 + 2) / 3) * 3 };
++        let version = index.version()?;
++        let expected = keys * if version == 2 { 20 } else { 32 };
++        let path = index.path.as_ref().ok_or_else(&invalid)?;
++        if !path.is_absolute() || index.bytes != Some(expected) { return Err(invalid()); }
++        let index_file = File::open(path).map_err(Error::SnapshotOpen)?;
++        let metadata = index_file.metadata().map_err(Error::SnapshotOpen)?;
++        if !metadata.is_file() || metadata.len() != expected { return Err(invalid()); }
++        // Present every readable source FD even on a cache hit: the kernel
++        // checks authority and actual inode identity, never just a pathname.
++        let files: Vec<File> = manifest.sources.iter()
++            .map(|source| File::open(&source.path))
++            .collect::<Result<_, _>>().map_err(Error::SnapshotOpen)?;
++        let fds: Vec<i32> = files.iter().map(|file| file.as_raw_fd()).collect();
++        let mut request = LineageRamLayout {
++            bytes: size as u64, sources: fds.as_ptr() as u64,
++            default_source_offset: region.default.source_offset,
++            index_bytes: expected, index_fd: index_file.as_raw_fd(),
++            nr_sources: fds.len() as u32, count: index.count, layout,
++            default_source: region.default.source, flags: 0, version, reserved: 0,
++        };
++        let ret = unsafe { libc::ioctl(device.as_raw_fd(), LINEAGE_RAM_IOC_ACQUIRE_LAYOUT, &mut request) };
++        if ret < 0 { return Err(Error::SnapshotOpen(io::Error::last_os_error())); }
++        info!("SnapWeave shared layout: hit={} entries={} bytes={}",
++            request.flags & 1 != 0, index.count, expected);
++        Ok(())
++    }
++
++    fn create_snapweave_region_inner(
++        manifest: &LineageManifest,
++        start_addr: GuestAddress,
++        size: usize,
++        prefault: bool,
++    ) -> Result<Arc<GuestRegionMmap>, Error> {
++        if manifest.cache_layout && (manifest.native_runs || manifest.linked_snapshot.is_some()) {
++            return Err(Error::Restore(MigratableError::Restore(anyhow!(
++                "cache_layout is supported only by fixed-VMA SnapWeave"
++            ))));
++        }
++        if manifest.native_runs_batch && !manifest.native_runs {
++            return Err(Error::Restore(MigratableError::Restore(anyhow!(
++                "native_runs_batch requires native_runs"
++            ))));
++        }
++        if let Some(spec) = &manifest.linked_snapshot {
++            if manifest.native_runs || !manifest.overlays.is_empty() || !manifest.extents.is_empty() {
++                return Err(Error::Restore(MigratableError::Restore(anyhow!(
++                    "linked snapshot cannot be combined with SnapWeave runs"
++                ))));
++            }
++            return linked_snapshot::create_region(spec, start_addr.raw_value(), size, prefault)
++                .map_err(Error::SnapshotOpen);
++        }
++        if manifest.native_runs {
++            return Self::create_lineage_native_runs(manifest, start_addr, size, prefault);
++        }
++        let indexed_region = manifest.regions.iter().find(|region|
++            region.gpa == start_addr.raw_value() && region.length == size as u64
++                && region.lookup_index.is_some());
++        // A prebuilt index already uses region-relative offsets and the final
++        // layout. Do not rebuild, sort, or materialize an overlay vector here.
++        let (default_mapping, extents) = if let Some(region) = indexed_region {
++            (Some(region.default.clone()), Vec::new())
++        } else {
++            manifest.region_mapping(start_addr.raw_value(), size as u64)?
++        };
++        info!(
++            "SnapWeave setup start: device={} gpa=0x{:x} size={} (0x{:x}) sources={} default={} overlays={} prefault={}",
++            LINEAGE_RAM_DEVICE,
++            start_addr.raw_value(),
++            size,
++            size,
++            manifest.sources.len(),
++            default_mapping.is_some(),
++            extents.len(),
++            prefault
++        );
++        let device = OpenOptions::new()
++            .read(true)
++            .write(true)
++            .open(LINEAGE_RAM_DEVICE)
++            .map_err(|err| {
++                error!(
++                    "SnapWeave open device failed: path={} error={}",
++                    LINEAGE_RAM_DEVICE, err
++                );
++                Error::SnapshotOpen(err)
++            })?;
++
++        if manifest.cache_layout {
++            let region = indexed_region.ok_or_else(|| Error::Restore(MigratableError::Restore(
++                anyhow!("cache_layout requires a matching indexed region")
++            )))?;
++            Self::acquire_lineage_layout(&device, manifest, region, size)?;
++        } else {
++        let map_size = LineageRamSize { bytes: size as u64 };
++        let ioctl_ret = unsafe {
++            libc::ioctl(device.as_raw_fd(), LINEAGE_RAM_IOC_SET_SIZE, &map_size)
++        };
++        if ioctl_ret < 0 {
++            let err = io::Error::last_os_error();
++            error!(
++                "SnapWeave SET_SIZE failed: fd={} bytes={} ret={} errno={}",
++                device.as_raw_fd(),
++                map_size.bytes,
++                ioctl_ret,
++                err
++            );
++            return Err(Error::SnapshotOpen(err));
++        }
++        info!("SnapWeave SET_SIZE complete: bytes={}", map_size.bytes);
++
++        for (expected_source_id, source) in manifest.sources.iter().enumerate() {
++            let file = OpenOptions::new()
++                .read(true)
++                .open(&source.path)
++                .map_err(|err| {
++                    error!(
++                        "SnapWeave open source failed: source_id={} path={} error={}",
++                        expected_source_id,
++                        source.path.display(),
++                        err
++                    );
++                    Error::SnapshotOpen(err)
++                })?;
++            let mut request = LineageRamSource {
++                fd: file.as_raw_fd(),
++                source_id: 0,
++            };
++            info!(
++                "SnapWeave ADD_SOURCE start: expected_source_id={} source_fd={} path={}",
++                expected_source_id,
++                request.fd,
++                source.path.display()
++            );
++            let ioctl_ret = unsafe {
++                libc::ioctl(
++                    device.as_raw_fd(),
++                    LINEAGE_RAM_IOC_ADD_SOURCE,
++                    &mut request,
++                )
++            };
++            if ioctl_ret < 0 {
++                let err = io::Error::last_os_error();
++                error!(
++                    "SnapWeave ADD_SOURCE failed: expected_source_id={} source_fd={} path={} ret={} errno={}",
++                    expected_source_id,
++                    request.fd,
++                    source.path.display(),
++                    ioctl_ret,
++                    err
++                );
++                return Err(Error::SnapshotOpen(err));
++            }
++            info!(
++                "SnapWeave ADD_SOURCE complete: expected_source_id={} allocated_source_id={} path={}",
++                expected_source_id,
++                request.source_id,
++                source.path.display()
++            );
++            if request.source_id != expected_source_id as u32 {
++                error!(
++                    "SnapWeave source ID mismatch: expected={} actual={} path={}",
++                    expected_source_id,
++                    request.source_id,
++                    source.path.display()
++                );
++                return Err(Error::Restore(MigratableError::Restore(anyhow!(
++                    "SnapWeave source ID allocation is not stable"
++                ))));
++            }
++            // The driver retains a file reference with fget(); `file` may
++            // close here while the sealed VMA keeps the source alive.
++        }
++
++        if let Some(default) = default_mapping {
++            let request = LineageRamDefault {
++                source_id: default.source,
++                reserved: 0,
++                source_offset: default.source_offset,
++            };
++            info!(
++                "SnapWeave SET_DEFAULT start: source_id={} source_offset=0x{:x}",
++                request.source_id, request.source_offset
++            );
++            let ioctl_ret = unsafe {
++                libc::ioctl(
++                    device.as_raw_fd(),
++                    LINEAGE_RAM_IOC_SET_DEFAULT,
++                    &request,
++                )
++            };
++            if ioctl_ret < 0 {
++                let err = io::Error::last_os_error();
++                error!(
++                    "SnapWeave SET_DEFAULT failed: source_id={} source_offset=0x{:x} errno={}",
++                    request.source_id, request.source_offset, err
++                );
++                return Err(Error::SnapshotOpen(err));
++            }
++            info!(
++                "SnapWeave SET_DEFAULT complete: source_id={} source_offset=0x{:x}",
++                request.source_id, request.source_offset
++            );
++        }
++
++        if let Some(index) = indexed_region.and_then(|region| region.lookup_index.as_ref()) {
++            let (layout, bytes) = index.decode()?;
++            let request = LineageRamIndex { data: bytes.as_ptr() as u64, bytes: bytes.len() as u64,
++                count: index.count, layout, version: index.version()?, reserved: 0 };
++            info!("SnapWeave LOAD_INDEX: layout={} entries={} bytes={}", index.layout, index.count, bytes.len());
++            let ret = unsafe { libc::ioctl(device.as_raw_fd(), LINEAGE_RAM_IOC_LOAD_INDEX, &request) };
++            if ret < 0 { return Err(Error::SnapshotOpen(io::Error::last_os_error())); }
++        } else {
++        let extent_requests: Vec<LineageRamExtent> = extents
++            .iter()
++            .map(|extent| LineageRamExtent {
++                gpa_offset: extent.gpa,
++                bytes: extent.length,
++                source_offset: extent.source_offset,
++                source_id: extent.source,
++                reserved: 0,
++            })
++            .collect();
++        if extent_requests.len() > u32::MAX as usize {
++            return Err(Error::Restore(MigratableError::Restore(anyhow!(
++                "SnapWeave extent count does not fit UAPI"
++            ))));
++        }
++        if !extent_requests.is_empty() {
++            let batch = LineageRamExtentBatch {
++                extents: extent_requests.as_ptr(),
++                count: extent_requests.len() as u32,
++                reserved: 0,
++            };
++            info!(
++                "SnapWeave ADD_EXTENTS_BATCH start: count={} first_gpa={:?} last_gpa={:?}",
++                batch.count,
++                extent_requests.first().map(|extent| extent.gpa_offset),
++                extent_requests.last().map(|extent| extent.gpa_offset),
++            );
++            let ioctl_ret = unsafe {
++                libc::ioctl(
++                    device.as_raw_fd(),
++                    LINEAGE_RAM_IOC_ADD_EXTENTS_BATCH,
++                    &batch,
++                )
++            };
++            if ioctl_ret < 0 {
++                let err = io::Error::last_os_error();
++                error!(
++                    "SnapWeave ADD_EXTENTS_BATCH failed: count={} ret={} errno={}",
++                    batch.count, ioctl_ret, err
++                );
++                return Err(Error::SnapshotOpen(err));
++            }
++            info!("SnapWeave ADD_EXTENTS_BATCH complete: count={}", batch.count);
++        }
++        }
++        let ioctl_ret = unsafe { libc::ioctl(device.as_raw_fd(), LINEAGE_RAM_IOC_SEAL) };
++        if ioctl_ret < 0 {
++            let err = io::Error::last_os_error();
++            error!(
++                "SnapWeave SEAL failed: fd={} extents={} size={} ret={} errno={}",
++                device.as_raw_fd(),
++                extents.len(),
++                size,
++                ioctl_ret,
++                err
++            );
++            return Err(Error::SnapshotOpen(err));
++        }
++        info!("SnapWeave SEAL complete: extents={} size={}", extents.len(), size);
++        }
++
++        let mut flags = libc::MAP_PRIVATE | libc::MAP_NORESERVE;
++        if prefault {
++            flags |= libc::MAP_POPULATE;
++        }
++        // Own the entire reservation so rollback/error/drop unmaps it. A
++        // build_raw wrapper is non-owning in vm-memory 0.16.1 and leaked the
++        // device mapping until process exit.
++        let mmap = MmapRegion::<AtomicBitmap>::build(
++            None, size, libc::PROT_READ | libc::PROT_WRITE,
++            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
++        ).map_err(Error::GuestMemoryRegion)?;
++        let ptr = unsafe {
++            libc::mmap(
++                mmap.as_ptr().cast(),
++                size,
++                libc::PROT_READ | libc::PROT_WRITE,
++                flags | libc::MAP_FIXED,
++                device.as_raw_fd(),
++                0,
++            )
++        };
++        if ptr == libc::MAP_FAILED {
++            let err = io::Error::last_os_error();
++            error!(
++                "SnapWeave mmap failed: fd={} size={} flags=0x{:x} errno={}",
++                device.as_raw_fd(),
++                size,
++                flags,
++                err
++            );
++            return Err(Error::SnapshotOpen(err));
++        }
++        info!(
++            "SnapWeave mmap complete: fd={} ptr={:?} size={} flags=0x{:x}",
++            device.as_raw_fd(),
++            ptr,
++            size,
++            flags
++        );
++        let region = GuestRegionMmap::new(mmap, start_addr).map_err(Error::GuestMemory)?;
++        info!(
++            "SnapWeave restored RAM at 0x{:x}, size=0x{:x}, extents={}",
++            start_addr.raw_value(),
++            size,
++            extents.len()
++        );
++        Ok(Arc::new(region))
++    }
++
++    /// One contiguous HVA/KVM RAM region, backed by ordinary MAP_PRIVATE file
++    /// VMAs per manifest run. Each VMA has the real vm_file/vm_pgoff, allowing
++    /// file rmap, reclaim, VMA splitting and private CoW to work natively.
++    /// This avoids the synthetic-VMA device's rmap limitation, at the cost of
++    /// potentially many Host VMAs; it is an explicit alternative backend.
++    fn create_lineage_native_runs(
++        manifest: &LineageManifest,
++        start_addr: GuestAddress,
++        size: usize,
++        prefault: bool,
++    ) -> Result<Arc<GuestRegionMmap>, Error> {
++        let setup_started = std::time::Instant::now();
++        if manifest.native_runs_random && prefault {
++            return Err(Error::Restore(MigratableError::Restore(anyhow!(
++                "native_runs_random cannot be combined with prefault"
++            ))));
++        }
++        let offline_index = manifest.regions.iter().find(|r|
++            r.gpa == start_addr.raw_value() && r.length == size as u64)
++            .and_then(|r| r.native_run_index.as_ref());
++        let merged = if let Some(index) = offline_index {
++            let (layout, data) = index.decode()?;
++            if index.version()? != 1 || layout != 0 || index.count == 0 {
++                return Err(Error::Restore(MigratableError::Restore(anyhow!(
++                    "native runs require a nonempty offline array"
++                ))));
++            }
++            let mut runs = Vec::with_capacity(index.count as usize);
++            let mut cursor = 0;
++            for (rank, key) in data.chunks_exact(32).enumerate() {
++                let lo = u64::from_le_bytes(key[0..8].try_into().unwrap());
++                let hi = u64::from_le_bytes(key[8..16].try_into().unwrap());
++                let offset = u64::from_le_bytes(key[16..24].try_into().unwrap());
++                let source = u32::from_le_bytes(key[24..28].try_into().unwrap());
++                let saved_rank = u32::from_le_bytes(key[28..32].try_into().unwrap());
++                if lo != cursor || hi <= lo || hi > size as u64 || saved_rank as usize != rank {
++                    return Err(Error::Restore(MigratableError::Restore(anyhow!(
++                        "invalid offline native run coverage/order"
++                    ))));
++                }
++                runs.push(LineageManifestExtent { gpa: lo, length: hi-lo, source, source_offset: offset });
++                cursor = hi;
++            }
++            if cursor != size as u64 {
++                return Err(Error::Restore(MigratableError::Restore(anyhow!("incomplete offline native runs"))));
++            }
++            runs
++        } else {
++        let (default, overlays) = manifest.region_mapping(start_addr.raw_value(), size as u64)?;
++        let invalid = || Error::Restore(MigratableError::Restore(anyhow!(
++            "invalid or out-of-file native SnapWeave run"
++        )));
++        let mut runs: Vec<LineageManifestExtent> = Vec::new();
++        let mut cursor = 0;
++        for overlay in overlays {
++            if overlay.gpa > cursor {
++                let base = default.as_ref().ok_or_else(invalid)?;
++                runs.push(LineageManifestExtent {
++                    gpa: cursor, length: overlay.gpa - cursor, source: base.source,
++                    source_offset: base.source_offset.checked_add(cursor).ok_or_else(invalid)?,
++                });
++            }
++            cursor = overlay.gpa.checked_add(overlay.length).ok_or_else(invalid)?;
++            runs.push(overlay);
++        }
++        if cursor < size as u64 {
++            let base = default.as_ref().ok_or_else(invalid)?;
++            runs.push(LineageManifestExtent {
++                gpa: cursor, length: size as u64 - cursor, source: base.source,
++                source_offset: base.source_offset.checked_add(cursor).ok_or_else(invalid)?,
++            });
++        }
++        // Coalesce affine neighbors before spending mmap calls / Host VMAs.
++        let mut merged: Vec<LineageManifestExtent> = Vec::new();
++        for run in runs {
++            if let Some(previous) = merged.last_mut() {
++                if previous.source == run.source
++                    && previous.gpa.checked_add(previous.length) == Some(run.gpa)
++                    && previous.source_offset.checked_add(previous.length) == Some(run.source_offset)
++                {
++                    previous.length = previous.length.checked_add(run.length).ok_or_else(invalid)?;
++                    continue;
++                }
++            }
++            merged.push(run);
++        }
++        merged
++        };
++        let decode_ns = setup_started.elapsed().as_nanos();
++        let invalid = || Error::Restore(MigratableError::Restore(anyhow!(
++            "invalid or out-of-file native SnapWeave run"
++        )));
++        let sources: Vec<File> = manifest.sources.iter().map(|source|
++            File::open(&source.path).map_err(Error::SnapshotOpen)
++        ).collect::<Result<_, _>>()?;
++        // One fstat per source, not one syscall for every run of that source.
++        let metadata = sources.iter().map(|file| file.metadata().map_err(Error::SnapshotOpen))
++            .collect::<Result<Vec<_>, _>>()?;
++        for run in &merged {
++            let metadata = metadata.get(run.source as usize).ok_or_else(&invalid)?;
++            if !metadata.is_file() || run.length == 0 || run.gpa % 4096 != 0
++                || run.length % 4096 != 0 || run.source_offset % 4096 != 0
++                || run.gpa.checked_add(run.length).filter(|end| *end <= size as u64).is_none()
++                || run.source_offset.checked_add(run.length)
++                    .filter(|end| *end <= metadata.len() && *end <= i64::MAX as u64).is_none()
++            {
++                return Err(invalid());
++            }
++        }
++        let validated_ns = setup_started.elapsed().as_nanos();
++        // MmapRegion owns this reservation. Any partial setup failure unmaps
++        // all installed runs as well as the remaining anonymous reservation.
++        let mmap = MmapRegion::<AtomicBitmap>::build(
++            None, size, libc::PROT_READ | libc::PROT_WRITE,
++            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
++        ).map_err(Error::GuestMemoryRegion)?;
++        let reserved_ns = setup_started.elapsed().as_nanos();
++        if manifest.native_runs_batch {
++            if prefault || sources.len() > 64 || merged.len() > 262144 {
++                return Err(Error::Restore(MigratableError::Restore(anyhow!(
++                    "native_runs_batch requires demand paging, <=64 sources and <=262144 runs"
++                ))));
++            }
++            // Keep source descriptors and copied arrays alive through the ioctl.
++            // No vm_mmap loop hidden here and no fallback to the legacy backend.
++            let batch_sources: Vec<LineageBatchSource> = sources.iter().map(|file|
++                LineageBatchSource { fd: file.as_raw_fd(), reserved: 0 }
++            ).collect();
++            let batch_runs: Vec<LineageBatchRun> = merged.iter().map(|run|
++                LineageBatchRun { offset: run.gpa, length: run.length,
++                    file_offset: run.source_offset, source: run.source, reserved: 0 }
++            ).collect();
++            let device = OpenOptions::new().read(true).write(true).open(LINEAGE_BATCH_DEVICE)
++                .map_err(Error::SnapshotOpen)?;
++            let mut request = LineageBatchMmap {
++                version: 1, nr_sources: batch_sources.len() as u32,
++                nr_runs: batch_runs.len() as u32, flags: 0,
++                sources: batch_sources.as_ptr() as u64, runs: batch_runs.as_ptr() as u64,
++                base: mmap.as_ptr() as u64, length: size as u64,
++                mapped_runs: 0, validate_ns: 0, lock_wait_ns: 0, map_ns: 0,
++            };
++            let ret = unsafe { libc::ioctl(device.as_raw_fd(), LINEAGE_BATCH_MMAP, &mut request) };
++            if ret != 0 {
++                // MmapRegion drops the entire owned reservation on any failure.
++                return Err(Error::SnapshotOpen(io::Error::last_os_error()));
++            }
++            if request.mapped_runs != batch_runs.len() as u64 {
++                return Err(Error::Restore(MigratableError::Restore(anyhow!(
++                    "native batch mmap returned an incomplete run count"
++                ))));
++            }
++            if manifest.native_runs_random {
++                // One advice call across the contiguous span, not one per VMA.
++                let ret = unsafe { libc::madvise(mmap.as_ptr().cast(), size, libc::MADV_RANDOM) };
++                if ret != 0 { return Err(Error::SnapshotOpen(io::Error::last_os_error())); }
++            }
++            info!("NativeBatchSetup runs={} kernel_validate_ns={} kernel_lock_wait_ns={} kernel_map_ns={} total_ns={}",
++                request.mapped_runs, request.validate_ns, request.lock_wait_ns, request.map_ns,
++                setup_started.elapsed().as_nanos());
++        } else {
++        for run in &merged {
++            let mut flags = libc::MAP_PRIVATE | libc::MAP_FIXED | libc::MAP_NORESERVE;
++            if prefault { flags |= libc::MAP_POPULATE; }
++            let address = unsafe { mmap.as_ptr().add(run.gpa as usize) };
++            let mapped = unsafe { libc::mmap(
++                address.cast(), run.length as usize, libc::PROT_READ | libc::PROT_WRITE,
++                flags, sources[run.source as usize].as_raw_fd(), run.source_offset as libc::off_t,
++            ) };
++            if mapped == libc::MAP_FAILED {
++                return Err(Error::SnapshotOpen(io::Error::last_os_error()));
++            }
++            if manifest.native_runs_random {
++                let ret = unsafe { libc::madvise(mapped, run.length as usize, libc::MADV_RANDOM) };
++                if ret != 0 {
++                    return Err(Error::SnapshotOpen(io::Error::last_os_error()));
++                }
++            }
++        }
++        }
++        info!("NativeRunSetup offline={} runs={} sources={} decode_ns={} validate_ns={} reserve_ns={} mmap_ns={} total_ns={}",
++            offline_index.is_some(), merged.len(), sources.len(), decode_ns,
++            validated_ns-decode_ns, reserved_ns-validated_ns,
++            setup_started.elapsed().as_nanos()-reserved_ns, setup_started.elapsed().as_nanos());
++        info!("SnapWeave native-runs restored RAM at 0x{:x}, size=0x{:x}, runs={}",
++            start_addr.raw_value(), size, merged.len());
++        let region = GuestRegionMmap::new(mmap, start_addr).map_err(Error::GuestMemory)?;
+         Ok(Arc::new(region))
+     }
+ 
+@@ -3202,3 +4227,130 @@
+         Ok(table)
+     }
+ }
++
++#[cfg(test)]
++mod lineage_native_tests {
++    use super::*;
++    use std::sync::atomic::{AtomicU64, Ordering};
++    static NEXT: AtomicU64 = AtomicU64::new(0);
++
++    #[test]
++    fn native_runs_cgroup_reclaim_and_refault() {
++        use std::io::Write;
++        use std::os::unix::fs::FileExt;
++        let reclaim = match std::env::var("LINEAGE_NATIVE_TEST_RECLAIM") {
++            Ok(path) => path,
++            Err(_) => {
++                println!("SKIP: use scripts/validate_native_reclaim.py with an owned cgroup");
++                return;
++            }
++        };
++        let directory = PathBuf::from(std::env::var("LINEAGE_NATIVE_TEST_DIRECTORY").unwrap());
++        let a = directory.join("a");
++        let b = directory.join("b");
++        let pages = 16384usize;
++        let bytes = pages * 4096;
++        let mut first = OpenOptions::new().write(true).create_new(true).open(&a).unwrap();
++        for i in 0..pages { first.write_all(&[(i % 251 + 1) as u8; 4096]).unwrap(); }
++        first.sync_all().unwrap();
++        drop(first);
++        let mut second = OpenOptions::new().write(true).create_new(true).open(&b).unwrap();
++        for _ in 0..16 { second.write_all(&[255u8; 4096]).unwrap(); }
++        second.sync_all().unwrap();
++        drop(second);
++        let manifest: LineageManifest = serde_json::from_value(serde_json::json!({
++            "native_runs": true, "sources": [{"path": a}, {"path": b}],
++            "default": {"source": 0, "source_offset": 0},
++            "overlays": [{"gpa": 16384, "length": 16384, "source": 1, "source_offset": 49152}]
++        })).unwrap();
++        let region = MemoryManager::create_snapweave_region(&manifest, GuestAddress(0), bytes, false).unwrap();
++        let pointer = region.as_ptr();
++        let verify = || {
++            let view = unsafe { std::slice::from_raw_parts(pointer, bytes) };
++            for i in 0..pages {
++                let value = if (4..8).contains(&i) { 255 } else { (i % 251 + 1) as u8 };
++                assert!(view[i * 4096..(i + 1) * 4096].iter().all(|byte| *byte == value));
++            }
++        };
++        verify();
++        let pagemap = File::open("/proc/self/pagemap").unwrap();
++        let present = || {
++            let mut entries = vec![0u8; pages * 8];
++            pagemap.read_exact_at(&mut entries, (pointer as u64 / 4096) * 8).unwrap();
++            entries.chunks_exact(8).filter(|entry|
++                u64::from_ne_bytes((*entry).try_into().unwrap()) >> 63 != 0).count()
++        };
++        let before = present();
++        let mut eagain = 0;
++        for _ in 0..5 {
++            let mut control = OpenOptions::new().write(true).open(&reclaim).unwrap();
++            if let Err(error) = control.write_all(b"268435456") {
++                assert_eq!(error.raw_os_error(), Some(libc::EAGAIN));
++                eagain += 1;
++            }
++        }
++        let after = present();
++        verify();
++        println!("NATIVE_RECLAIM_RESULT={}", serde_json::json!({
++            "backend": "native-runs", "present_before": before, "present_after": after,
++            "eagain_requests": eagain, "refault_content_pass": true,
++            "mapped_bytes": bytes, "source_files": 2,
++        }));
++        assert_eq!(before, pages);
++        assert!(after < before / 2, "clean file PTEs did not substantially reclaim");
++        drop(region);
++        fs::remove_file(a).unwrap();
++        fs::remove_file(b).unwrap();
++    }
++
++    #[test]
++    fn native_runs_cow_split_refault_and_owned_drop() {
++        let directory = std::env::temp_dir().join(format!("lineage-native-{}-{}",
++            std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
++        fs::create_dir(&directory).unwrap();
++        let a = directory.join("a");
++        let b = directory.join("b");
++        let mut original = vec![0u8; 16 * 4096];
++        let mut second = original.clone();
++        for i in 0..16 {
++            original[i * 4096..(i + 1) * 4096].fill(i as u8);
++            second[i * 4096..(i + 1) * 4096].fill(128 + i as u8);
++        }
++        fs::write(&a, &original).unwrap();
++        fs::write(&b, &second).unwrap();
++        let manifest: LineageManifest = serde_json::from_value(serde_json::json!({
++            "native_runs": true, "sources": [{"path": a}, {"path": b}],
++            "default": {"source": 0, "source_offset": 0},
++            "overlays": [{"gpa": 16384, "length": 16384, "source": 1, "source_offset": 49152}]
++        })).unwrap();
++        let left = MemoryManager::create_snapweave_region(&manifest, GuestAddress(0), original.len(), false).unwrap();
++        let right = MemoryManager::create_snapweave_region(&manifest, GuestAddress(0), original.len(), false).unwrap();
++        let pointer = left.as_ptr();
++        let peer = right.as_ptr();
++        let mut expected = original.clone();
++        expected[16384..32768].copy_from_slice(&second[49152..65536]);
++        unsafe {
++            // Split inside the overlay before any fault; then verify all bytes.
++            assert_eq!(libc::mprotect(pointer.add(6 * 4096).cast(), 6 * 4096, libc::PROT_READ), 0);
++            assert_eq!(std::slice::from_raw_parts(pointer, expected.len()), expected);
++            assert_eq!(std::slice::from_raw_parts(peer, expected.len()), expected);
++            *pointer.add(4 * 4096) = 250;
++            assert_eq!(*peer.add(4 * 4096), 140);
++            assert_eq!(libc::madvise(pointer.cast(), expected.len(), libc::MADV_DONTNEED), 0);
++            assert_eq!(std::slice::from_raw_parts(pointer, expected.len()), expected);
++        }
++        assert_eq!(fs::read(&a).unwrap(), original);
++        assert_eq!(fs::read(&b).unwrap(), second);
++        drop(left);
++        let mut residency = [0u8; 16];
++        assert_eq!(unsafe { libc::mincore(pointer.cast(), original.len(), residency.as_mut_ptr()) }, -1);
++        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ENOMEM));
++        drop(right);
++        let mut invalid = manifest.clone();
++        invalid.overlays[0].source_offset = original.len() as u64;
++        assert!(MemoryManager::create_snapweave_region(&invalid, GuestAddress(0), original.len(), false).is_err());
++        fs::remove_file(a).unwrap();
++        fs::remove_file(b).unwrap();
++        fs::remove_dir(directory).unwrap();
++    }
++}
+diff --git a/hypervisor/vmm/src/seccomp_filters.rs b/hypervisor/vmm/src/seccomp_filters.rs
+--- a/hypervisor/vmm/src/seccomp_filters.rs
++++ b/hypervisor/vmm/src/seccomp_filters.rs
+@@ -78,6 +78,18 @@
+ const SIOCSIFMTU: u64 = 0x8922;
+ const SIOCSIFHWADDR: u64 = 0x8924;
+ const SIOCSIFNETMASK: u64 = 0x891c;
++
++// Experimental SnapWeave device commands.  The VMM's seccomp policy
++// matches ioctl requests by argument 1, not merely by SYS_ioctl.
++const LINEAGE_RAM_SET_SIZE: u64 = 0x4008_c701;
++const LINEAGE_RAM_ADD_SOURCE: u64 = 0xc008_c702;
++const LINEAGE_RAM_ADD_EXTENT: u64 = 0x4020_c703;
++const LINEAGE_RAM_SEAL: u64 = 0xc704;
++const LINEAGE_RAM_SET_DEFAULT: u64 = 0x4010_c705;
++const LINEAGE_RAM_ADD_EXTENTS_BATCH: u64 = 0x4010_c706;
++const LINEAGE_RAM_LOAD_INDEX: u64 = 0x4020_c707;
++const LINEAGE_RAM_ACQUIRE_LAYOUT: u64 = 0xc040_c708;
++const LINEAGE_BATCH_MMAP: u64 = 0xc050_4c40;
+ 
+ // See include/uapi/linux/vfio.h in the kernel code.
+ const VFIO_GET_API_VERSION: u64 = 0x3b64;
+@@ -470,6 +482,28 @@
+     ])
+ }
+ 
++fn create_snapweave_ioctl_seccomp_rule() -> Result<Vec<SeccompRule>, BackendError> {
++    Ok(or![
++        and![Cond::new(1, ArgLen::Dword, Eq, LINEAGE_RAM_SET_SIZE)?],
++        and![Cond::new(1, ArgLen::Dword, Eq, LINEAGE_RAM_ADD_SOURCE)?],
++        and![Cond::new(1, ArgLen::Dword, Eq, LINEAGE_RAM_ADD_EXTENT)?],
++        and![Cond::new(1, ArgLen::Dword, Eq, LINEAGE_RAM_ADD_EXTENTS_BATCH)?],
++        and![Cond::new(1, ArgLen::Dword, Eq, LINEAGE_RAM_LOAD_INDEX)?],
++        and![Cond::new(1, ArgLen::Dword, Eq, LINEAGE_RAM_ACQUIRE_LAYOUT)?],
++        and![Cond::new(1, ArgLen::Dword, Eq, LINEAGE_BATCH_MMAP)?],
++        and![Cond::new(1, ArgLen::Dword, Eq, LINEAGE_RAM_SET_DEFAULT)?],
++        and![Cond::new(1, ArgLen::Dword, Eq, LINEAGE_RAM_SEAL)?],
++    ])
++}
++
++fn create_vmm_thread_ioctl_seccomp_rule(
++    hypervisor_type: HypervisorType,
++) -> Result<Vec<SeccompRule>, BackendError> {
++    let mut rules = create_vmm_ioctl_seccomp_rule(hypervisor_type)?;
++    rules.extend(create_snapweave_ioctl_seccomp_rule()?);
++    Ok(rules)
++}
++
+ fn pty_foreground_thread_rules() -> Result<Vec<(i64, Vec<SeccompRule>)>, BackendError> {
+     Ok(vec![
+         (libc::SYS_close, vec![]),
+@@ -539,7 +573,7 @@
+         (libc::SYS_getuid, vec![]),
+         (
+             libc::SYS_ioctl,
+-            create_vmm_ioctl_seccomp_rule(hypervisor_type)?,
++            create_vmm_thread_ioctl_seccomp_rule(hypervisor_type)?,
+         ),
+         (libc::SYS_getcwd, vec![]),
+         (libc::SYS_io_uring_enter, vec![]),
+@@ -858,6 +892,8 @@
+     ioctl_rule.extend(rule);
+     let rule = create_pty_foreground_ioctl_seccomp_rule()?;
+     ioctl_rule.extend(rule);
++    let rule = create_snapweave_ioctl_seccomp_rule()?;
++    ioctl_rule.extend(rule);
+     let rule = create_vmm_ioctl_seccomp_rule(hypervisor_type)?;
+     ioctl_rule.extend(rule);
+     let rule = create_vcpu_ioctl_seccomp_rule(hypervisor_type)?;
+diff --git a/hypervisor/vmm/src/vm.rs b/hypervisor/vmm/src/vm.rs
+--- a/hypervisor/vmm/src/vm.rs
++++ b/hypervisor/vmm/src/vm.rs
+@@ -784,6 +784,8 @@
+             None,
+             None,
+             None,
++            None,
++            false,
+             #[cfg(target_arch = "x86_64")]
+             sgx_epc_config,
+         )
+@@ -833,6 +835,7 @@
+         sandbox_id: String,
+         vcpu_started: Arc<AtomicBool>,
+         memory_vol_url: Option<&str>,
++        lineage_manifest_url: Option<&str>,
+     ) -> Result<Self> {
+         let timestamp = Instant::now();
+ 
+@@ -857,6 +860,7 @@
+                 prefault,
+                 phys_bits,
+                 memory_vol_url,
++                lineage_manifest_url,
+             )
+             .map_err(Error::MemoryManager)?
+         } else {

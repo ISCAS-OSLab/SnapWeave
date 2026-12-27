@@ -1,0 +1,102 @@
+{
+  "task_id": "103",
+  "actions_sha256": "9607e50b9525379a2d2c4eb6af1ee78c944410155c7cd9f7f2d084bd6b9dba05",
+  "input_patch": "\nimport platform as _osworld_platform\nimport pyautogui as _osworld_pyautogui\n\n_osworld_shift_chars = '~!@#$%^&*()_+' + chr(123) + chr(125) + '|:\"<>?'\n_osworld_linux_shift_chars = '~!@#$%^&*()_+' + chr(123) + chr(125) + '|:\">?'\n_osworld_pyautogui.isShiftCharacter = (\n    lambda character: character.isupper()\n    or character in (\n        _osworld_linux_shift_chars\n        if _osworld_platform.system() == \"Linux\"\n        else _osworld_shift_chars\n    )\n)\n",
+  "desktop_preflight": "python3 -c 'import pyautogui; assert tuple(pyautogui.size()) == (1920,1080)'",
+  "setup_commands": [
+    "mkdir -p /home/user/Desktop /home/user/Documents/FreeCAD"
+  ],
+  "uploads": [
+    {
+      "local_path": "drawing.pdf",
+      "guest_path": "/home/user/Desktop/drawing.pdf",
+      "sha256": "c9764ca37a878f514eaff7762f70ba8c2d9c5c5169bb2c3f44262312fbfbf717"
+    },
+    {
+      "local_path": "ref.jpg",
+      "guest_path": "/home/user/Desktop/ref.jpg",
+      "sha256": "ae3b9d4e63b0a26259deab4f58e35f0dba4e78256154c2494447982823ffc5f0"
+    }
+  ],
+  "launch_commands": [
+    "nohup xdg-open /home/user/Desktop/drawing.pdf > /tmp/snapweave-desktop-launch-0.log 2>&1 < /dev/null &",
+    "nohup xdg-open /home/user/Desktop/ref.jpg > /tmp/snapweave-desktop-launch-1.log 2>&1 < /dev/null &",
+    "nohup freecad > /tmp/snapweave-desktop-launch-2.log 2>&1 < /dev/null &"
+  ],
+  "readiness_commands": [
+    "python3 -c 'import subprocess,time\nready=False\nfor _ in range(480):\n r=subprocess.run(['\"'\"'wmctrl'\"'\"','\"'\"'-l'\"'\"'],text=True,capture_output=True)\n for line in r.stdout.splitlines():\n  if '\"'\"'FreeCAD 0.19'\"'\"' not in line:continue\n  wid=line.split()[0]\n  prop=subprocess.run(['\"'\"'xprop'\"'\"','\"'\"'-id'\"'\"',wid,'\"'\"'_NET_WM_WINDOW_TYPE'\"'\"'],text=True,capture_output=True)\n  if '\"'\"'_NET_WM_WINDOW_TYPE_NORMAL'\"'\"' in prop.stdout:\n   ready=True\n   break\n if ready:break\n time.sleep(0.25)\nelse:raise RuntimeError('\"'\"'Normal application window did not appear; splash screen is insufficient'\"'\"')\n'"
+  ],
+  "action_adaptations": {
+    "2": {
+      "kind": "activate_application",
+      "application": "Files",
+      "wm_class_contains": "org.gnome.Nautilus",
+      "launch_argv": [
+        "nautilus",
+        "--new-window",
+        "/home/user"
+      ],
+      "source_command_sha256": "9f1b4ee7390b241347399dc9ce1efc463dab4e5e59b02a9237a439efb5fe14bd",
+      "reason": "Activate the recorded Dock application by identity and verify the active window before continuing."
+    },
+    "5": {
+      "kind": "activate_application",
+      "application": "Terminal",
+      "wm_class_contains": "gnome-terminal-server.Gnome-terminal",
+      "launch_argv": [
+        "gnome-terminal",
+        "--window"
+      ],
+      "source_command_sha256": "e62f1e3c2088f787c8c31f89dbbf8075ca927bbbbb236989e030a1e5e23409bd",
+      "reason": "Activate the recorded Dock application by identity and verify the active window before continuing."
+    },
+    "58": {
+      "kind": "close_window",
+      "application": "Image Viewer",
+      "wm_class_contains": "eog.Eog",
+      "title_equals": "Image Viewer",
+      "source_command_sha256": "e52b49dafda7b0451118fd35cbcb91f4bc2fcdef6477370c9873d119c5761846",
+      "reason": "Close the foreground EOG window opened by the preceding ref.jpg command. EOG exposes generic X11 title Image Viewer, not its visible filename; require active X11 window identity and verify disappearance. Filename is expected from trace context, not independently verified by X11.",
+      "require_active": true,
+      "expected_document": "ref.jpg"
+    },
+    "59": {
+      "kind": "move_window",
+      "application": "Terminal",
+      "wm_class_contains": "gnome-terminal-server.Gnome-terminal",
+      "frame_position": [
+        157,
+        878
+      ],
+      "source_command_sha256": "7956ae20200e11b4f862a878009dbe624146038073e9a43a7c843f0725810d72",
+      "reason": "Target the recorded window and verify the close or move. Use title-bar drag relative to the identified visible frame; account for GTK shadows and verify resulting position. WM programmatic moves clamp partly off-screen windows.",
+      "titlebar_offset": [
+        366,
+        22
+      ],
+      "title_suffix": ": ~"
+    },
+    "74": {
+      "kind": "accessible_menu",
+      "accessible_application": "FreeCAD",
+      "menu_path": [
+        "View",
+        "Panels"
+      ],
+      "source_command_sha256": "e1ea422fbf3199d8f48a04d1aad646f2ea0b51fe07b3aec12a15e75e2390325f",
+      "reason": "Select the recorded menu item by its accessibility name because the screen coordinates can differ."
+    },
+    "75": {
+      "kind": "accessible_menu",
+      "accessible_application": "FreeCAD",
+      "menu_path": [
+        "View",
+        "Panels",
+        "Python console"
+      ],
+      "source_command_sha256": "734ba3024ab5cfc6f5b2a775bbf939d60a0cb73aa1948994b4d462da9f9d2e82",
+      "reason": "Select the recorded menu item by its accessibility name because the screen coordinates can differ.",
+      "verify_panel": "Python console"
+    }
+  }
+}

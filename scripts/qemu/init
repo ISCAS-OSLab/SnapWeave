@@ -1,0 +1,38 @@
+#!/bin/sh
+# PID 1 inside the disposable guest. Do not run this on a host.
+[ "$$" = 1 ] || exit 1
+export PATH=/usr/bin:/bin
+/bin/busybox --install -s /bin
+set -eu
+trap 'poweroff -f' EXIT
+mount -t devtmpfs devtmpfs /dev
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+exec >/dev/console 2>&1
+echo "Guest kernel: $(uname -r)"
+mount -t xfs /dev/vda /tmp
+mkdir -p /dev/shm
+mount -t tmpfs tmpfs /dev/shm
+insmod /snapweave.ko enable_file_rmap=1
+test -c /dev/snapweave
+test "$(cat /sys/module/snapweave/parameters/enable_file_rmap)" = Y
+case " $(cat /proc/cmdline) " in
+    *" sw_nested=off "*) echo 'SKIP: nested KVM disabled' ;;
+    *)
+        if [ -c /dev/kvm ]; then
+            export SNAPWEAVE_NESTED=1
+        elif grep -qw sw_nested=required /proc/cmdline; then
+            echo 'FAIL: nested KVM required but unavailable'
+            exit 1
+        else
+            echo 'SKIP: nested KVM unavailable'
+        fi ;;
+esac
+cd /sw
+/testdev
+python3 scripts/validate_shared_layout.py --execute
+python3 code/snapweave/test_run_readahead.py --source-dir /tmp --policy native
+python3 scripts/validate_catalog_lifecycle.py --fixture-root /tmp --backend device --execute
+rmmod snapweave
+umount /tmp
+echo SNAPWEAVE_QEMU_PASS

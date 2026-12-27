@@ -1,0 +1,272 @@
+{
+  "upstream": "https://github.com/TencentCloud/CubeSandbox.git",
+  "base_commit": "a706c83e53b2dbe03b78985421d1612fbdb183e9",
+  "note": "Cube integration and SDK are pinned to base_commit. Use distinct component identifiers when deploying to existing inventory.",
+  "selected_cube_files": {
+    "hypervisor/vmm/src/memory_manager.rs": {
+      "base_sha256": "d7ba6169883b6c7cf5ca76d7bf6e4281dd2d2505a9789b624e3cc0e519df16e5",
+      "artifact_sha256": "b9a744194bc022d28e06829f99c8fc67a7a943a9f62f6a63cff16ede6f0ea863",
+      "selected_old_hunk_starts": [
+        33,
+        65,
+        696,
+        721,
+        1039,
+        1077,
+        1331,
+        1363,
+        1592,
+        3202
+      ]
+    },
+    "hypervisor/vmm/src/config.rs": {
+      "base_sha256": "cf5150a5d8a54a46f492827e69acc0af11fe1c9c3d5957410e80be08fd0cfe54",
+      "artifact_sha256": "5e5ac6085e33057aa5cfaee767fe09f9967ae853e987812390a89099e859e94b",
+      "selected_old_hunk_starts": [
+        2123,
+        2131,
+        2141,
+        2160,
+        2171
+      ]
+    },
+    "hypervisor/vmm/src/seccomp_filters.rs": {
+      "base_sha256": "4a819bae3feccee6ccecce8e9201804b41ad71b69a9089139e811301d7c2a3ca",
+      "artifact_sha256": "58b6a081f5ab87cbdc177bc3c11a2013045606c355e86bcbb2f91e4b5479a9c0",
+      "selected_old_hunk_starts": [
+        78,
+        470,
+        539,
+        858
+      ]
+    },
+    "hypervisor/vmm/src/lib.rs": {
+      "base_sha256": "62d214c46d4d997e23ebb2c0cc107089ad7aa53b086a187c28ac31e06020a060",
+      "artifact_sha256": "b0321249cee5e6da8b6619e3dab9be01a994d5070da99dc63840306bd10aaa89",
+      "selected_old_hunk_starts": [
+        796,
+        1344
+      ]
+    },
+    "hypervisor/vmm/src/vm.rs": {
+      "base_sha256": "44f24b02e218fdb0ac626d3abd2855058551384cf811afd172c3376f2fe385df",
+      "artifact_sha256": "85886bff105905fb54aec3f387f130f0a92f182b19d9437e77156085a3169608",
+      "selected_old_hunk_starts": [
+        784,
+        833,
+        857
+      ]
+    },
+    "CubeShim/shim/src/sandbox/config.rs": {
+      "base_sha256": "3b0381c56aac97072700e867697c90b7daac23625b188a0436043c950e43794a",
+      "artifact_sha256": "479836c4f744e20709d457a3bd844fc653c318e6cf71404495aacd43a0b98da0",
+      "selected_old_hunk_starts": [
+        30,
+        60,
+        90,
+        170,
+        262
+      ]
+    },
+    "CubeShim/shim/src/sandbox/sb.rs": {
+      "base_sha256": "f08afdc605e1d0dd7de59ff8e9ad0625ff20888e05798f9b161e7445f302cb61",
+      "artifact_sha256": "4f52cf4e2a5e9076042c838bd6b22978c2a58fb1f8542de7b6aa5e16161b85eb",
+      "selected_old_hunk_starts": [
+        968,
+        977
+      ]
+    },
+    "CubeShim/shim/src/service/update_ext.rs": {
+      "base_sha256": "b601be14e88a42ea9bebe14bcbea1009b152f9c9c53f201b60ee122dda17beec",
+      "artifact_sha256": "6e08be816a1aac46052ee74a5ce7fc2da106b2c5c81fea4c7de77fe5d686a82a",
+      "selected_old_hunk_starts": [
+        74,
+        88
+      ]
+    },
+    "Cubelet/services/cubebox/annotation.go": {
+      "base_sha256": "5983b923f3423555c61ea52db35c0b1cf2ae0f9b7e94077f3535ea7dc634b1f9",
+      "artifact_sha256": "9d826b3e0e2c08a032e367f556dcbc7f575e487cfe1b40d8593d911ad962a08e",
+      "selected_old_hunk_starts": [
+        68
+      ]
+    },
+    "Cubelet/services/cubebox/cube_container_create.go": {
+      "base_sha256": "a1ff20652140f5f3b755d7c9495ee423c3298b2990fff0df12d57ce072efc6a3",
+      "artifact_sha256": "b2edbc4ad373fd143f22040d3f30b206f9bdf2cc2dff2019122d34d3424b9475",
+      "selection": "exact-key lineage metadata/annotation bridge and native regression tests",
+      "selected_old_hunk_starts": [
+        347,
+        578
+      ]
+    },
+    "Cubelet/services/cubebox/runc_container_op.go": {
+      "base_sha256": "706cc174271108ae7547c59d0f289f41c5a17cb5cd459c134cda2014921af14d",
+      "artifact_sha256": "99266130a9225e895dbf89a90ce3540348493ed9862824e627b919ea67f88749",
+      "selected_old_hunk_starts": [
+        8,
+        342
+      ]
+    },
+    "Cubelet/services/cubebox/service.go": {
+      "base_sha256": "57ca6347525bdc58010b8b1eb53b4dcd3a5b92062ce89cfbfccb19b9a836eb55",
+      "artifact_sha256": "0dde69a89b34583da67b601001aa163a6de4d93d2eef0f66e5e7668fdad1dd53",
+      "selected_old_hunk_starts": [
+        279
+      ]
+    },
+    "Cubelet/pkg/constants/const.go": {
+      "base_sha256": "7f6edca787ab8c0054ecbf92c160df1af182e95e2234c3b975dfe2a41670d0c3",
+      "artifact_sha256": "56bb68a28628858526daa176de1add2e95fe5a2d0082889d42da96138cf4c337",
+      "selection": "one constant inserted in pristine base",
+      "selected_old_hunk_starts": [
+        283
+      ]
+    },
+    "CubeAPI/src/services/sandboxes.rs": {
+      "base_sha256": "c1096af031c8cd429d0b4e4d2c1ab67b683b018488dc88c8167875ffa92811c5",
+      "artifact_sha256": "7342401f721712e6a6b06169abd97dc01f90d42dae3c14669e2219240466e9a2",
+      "selection": "exact-key lineage metadata/annotation bridge and native regression tests",
+      "selected_old_hunk_starts": [
+        62,
+        189,
+        2881
+      ]
+    },
+    "CubeMaster/pkg/base/constants/constants.go": {
+      "base_sha256": "8911d6e71b96a8d05b0ce1cb76a88d715715c4697a85cf7fceabb0a74f4c4b78",
+      "artifact_sha256": "c9479885afd18febcc59acd74c4c2114092bc7f4859e0b07a5c1df2a5c96fede",
+      "selection": "exact-key lineage metadata/annotation bridge and native regression tests",
+      "selected_old_hunk_starts": [
+        64
+      ]
+    },
+    "CubeMaster/pkg/service/sandbox/util.go": {
+      "base_sha256": "4995836429bb200a62148df32b6824369e13e8e48ede76b77a05c38340874c51",
+      "artifact_sha256": "b2c8bca8d271ab94f56c4167c10af3bd16b5187e5ba8b0e172e20c4c592c585a",
+      "selection": "exact-key lineage metadata/annotation bridge and native regression tests",
+      "selected_old_hunk_starts": [
+        907
+      ]
+    },
+    "CubeMaster/pkg/service/sandbox/util_test.go": {
+      "base_sha256": "dd4afb7b165d2741011818d1fc4081fcc88c6dbcf61a602cef847e1348ae2d3b",
+      "artifact_sha256": "359e509ddc31d965dd3e68dcac683570393b2e5d0c73a27831f7b54f8c450f5e",
+      "selection": "exact-key lineage metadata/annotation bridge and native regression tests",
+      "selected_old_hunk_starts": [
+        287
+      ]
+    },
+    "CubeMaster/pkg/service/httpservice/cube/cubeboxutil.go": {
+      "base_sha256": "2669bd7c87e89ad493c741518ed76aeca54b34c205e145f953d6ad8387ef2159",
+      "artifact_sha256": "92adf16d6c323bf903ae6940c3b7a2cc0cf3a27d66d108880cb673a4b0880a0b",
+      "selection": "exact-key lineage metadata/annotation bridge and native regression tests",
+      "selected_old_hunk_starts": [
+        245
+      ]
+    },
+    "CubeMaster/pkg/templatecenter/store.go": {
+      "base_sha256": "af7c061ded1b5bef1fd89c4e6fd001143fc4746d8c7b73b8f6b8ea9ae7c9cfe7",
+      "artifact_sha256": "6e28af2bc11e2c5d87d264d5d42c94129fab0e07cbedb39989ee098e5d693452",
+      "selection": "exact-key lineage metadata/annotation bridge and native regression tests",
+      "selected_old_hunk_starts": [
+        2037
+      ]
+    },
+    "CubeMaster/pkg/service/httpservice/cube/cubeboxutil_test.go": {
+      "base_sha256": "e8b6e056cfaf50108bf836c8a2d9eb770bfdf45fafa29423f67258ea28e51d6c",
+      "artifact_sha256": "761c629d9ed2e1af71c1663b02027624d13c5fa9e57055ccabbf2d1e7453eeca",
+      "selection": "exact-key lineage metadata/annotation bridge and native regression tests",
+      "selected_old_hunk_starts": [
+        222
+      ]
+    },
+    "CubeMaster/pkg/templatecenter/store_test.go": {
+      "base_sha256": "441470d3827b8180daab62cdb4ddbbf90fb523b0f4e2b8072f0481ba81d54755",
+      "artifact_sha256": "66f7a76c596d68cb625c6fca0a95ad1cf2f906ba05a8a3edf486842ef1b8e34a",
+      "selection": "exact-key lineage metadata/annotation bridge and native regression tests",
+      "selected_old_hunk_starts": [
+        972
+      ]
+    },
+    "hypervisor/vmm/src/linked_snapshot.rs": {
+      "base_sha256": null,
+      "artifact_sha256": "92ac884900994d54b6e364312ceb0ac04363ec29216bce77bd2f7fc321977a0b",
+      "selected_old_hunk_starts": [
+        0
+      ]
+    }
+  },
+  "copied_files": {
+    "code/snapweave/snapweave.c": {
+      "source": "cube-working-tree/lineage_ram/lineage_ram.c",
+      "sha256": "7e68c5517a701c79f46a54f904b3fda3c06f2eaa1c545362241563696b979461",
+      "artifact_sha256": "b17cec39e2fc8d276232d6f8ee0674367a5409d7fb7d307f88ce3eed8bfcaae2"
+    },
+    "code/snapweave/snapweave_uapi.h": {
+      "source": "cube-working-tree/lineage_ram/lineage_ram_uapi.h",
+      "sha256": "f9963d1ecf42836846d7abda791e7067628d7b71115d7098b03dd445feaad60b",
+      "artifact_sha256": "08d181531549df6b0a47083a2daa5e12ff2eb465e2cf6723205ecc7e76a4ca5a"
+    },
+    "code/snapweave/snapweave_test.c": {
+      "source": "cube-working-tree/lineage_ram/lineage_ram_test.c",
+      "sha256": "04a2603643a580b54fd34b885459cff0d3e970b6064dcd2fa489e9023c5d2e2b",
+      "artifact_sha256": "08a962a028489032433656174b3d6e134a20031648e4a2801eb91f8226244fe0"
+    },
+    "code/snapweave/test_teardown_regression.sh": {
+      "source": "cube-working-tree/lineage_ram/test_teardown_regression.sh",
+      "sha256": "3d6424caa5d84120b668b8d1ec7dd7e341f37193974ea86d410d0a895e5b8332",
+      "artifact_sha256": "08f0b6819567fa0a11957044c21fd4442a6a0f01d8f09c0a1f5b342925e978e7"
+    },
+    "code/snapweave/Makefile": {
+      "source": "cube-working-tree/lineage_ram/Makefile",
+      "sha256": "54b59759f5224885041bba797d419d154a14633be55fe72d716a549b4fa52135",
+      "artifact_sha256": "e3c9cfc3c08b1bc0b4797342f61be7dc3e18060a14ed7251d4197b97d839a7f2"
+    },
+    "code/snapweave/README.md": {
+      "source": "cube-working-tree/lineage_ram/README.md",
+      "sha256": "68541fc3a24a3829f67399dd0c519b3d352543b1467961b56f49c00f6cbabd0c",
+      "artifact_sha256": "e268eedae60bcbae52dd685fa05d258e8029aa510c1f95ff7e754ec647916aca"
+    },
+    "LICENSES/GPL-2.0.txt": {
+      "source": "GPL-2 system license text",
+      "sha256": "edaef632cbb643e4e7a221717a6c441a4c1a7c918e6e4d56debc3d8739b233f6",
+      "artifact_sha256": "edaef632cbb643e4e7a221717a6c441a4c1a7c918e6e4d56debc3d8739b233f6"
+    },
+    "builder/build_manifest.py": {
+      "source": "experiments/mini-swe-snapshot-sharing/reflink_folio/build_manifest.py",
+      "sha256": "a56569857dcb14383c84e88d2c787606f318d4d5522c99357cc559e81db1b8f3",
+      "artifact_sha256": "8ca09a0cdd634e8afc9ce257851ab4d65ab20a483adc4545777d033a3658dc12"
+    }
+  },
+  "sdk_base_commit": "a706c83e53b2dbe03b78985421d1612fbdb183e9",
+  "sdk_files": {
+    "sdk/python/.gitignore": "c6fb15b497c707beaba954c6eef3d2f70ed3a0430f71c92be5d5f46728b04d6c",
+    "sdk/python/README.md": "05a41a96fd6a076f378b464b74692246109c3134942a55fa68b7dfbe506ff34b",
+    "sdk/python/README.zh.md": "9bb2f978a7c401fa6f166a3809125963d4bf36f56f2a6517fe6267b1b8f23dae",
+    "sdk/python/cubesandbox/__init__.py": "81f349dcdef2b04e7c256dc5d5e9ab6f8cac278d1c1285e3409f8e161eca6c59",
+    "sdk/python/cubesandbox/_commands.py": "9310349dc54d62ecc9d3f7113be2f35850792088d82c3dc7e72f123e953ebec9",
+    "sdk/python/cubesandbox/_config.py": "f5a1519a1244afa99fbad305a56d5e6310da778de6d94eee67d8228e92f4398d",
+    "sdk/python/cubesandbox/_exceptions.py": "aea6450db53a38d6dd6fb0b13b745ac6fc795ab2128f5671e872d18d5fd2e764",
+    "sdk/python/cubesandbox/_filesystem.py": "89099adfb330dc7ead77700e550cc7b447dba9b40135e6b6f40c18b5a041d588",
+    "sdk/python/cubesandbox/_models.py": "9cdd50a149fb86c1b62b1a370ad1e337e18b0bc2c7a9b948a9354c55c56bb567",
+    "sdk/python/cubesandbox/_policy.py": "b551faf31e50e98c9f4de5500fd0e9e9616939c5ae1265ab6af478634f4a67d0",
+    "sdk/python/cubesandbox/_pty.py": "6633103b2f83aa9fdd80d67df3959d33d1962c95f9ef7df00dcc94bb36b02a34",
+    "sdk/python/cubesandbox/_stream.py": "e66aba187f4662336213f6ee0bbe567d8e3f141237cd9d63354758b40a5cf57d",
+    "sdk/python/cubesandbox/_template.py": "532d62d2365e1535d84463e91e585fd19f5d597df50e3c4e23bafc772499a4cc",
+    "sdk/python/cubesandbox/_transport.py": "372c04efa4f01f38291e4481db319beb6d8cdbdaf42168742bfbcae8c36d0e90",
+    "sdk/python/cubesandbox/_volume.py": "40f1693948ca8417a129029731f4392c3b905a63012a628a781ef002d6f62752",
+    "sdk/python/cubesandbox/sandbox.py": "244b1957ac563d2d259f939302c74907619c3791838981b85520b4f2beb02c12",
+    "sdk/python/docs/volume.md": "3e2f7c8c19e0868096e1c52db50db38e4687dfdf3ef84d13eb26c91d7ced82b2",
+    "sdk/python/docs/volume.zh.md": "28f2aeddfe7463c066f1b908d0b195ab96eee3088e6fef6880aa8cb39d222cae",
+    "sdk/python/pyproject.toml": "9789ca73a094e4097cb5dbe80c97bafee7ecd1513861807bdad85522296b83e7",
+    "sdk/python/tests/conftest.py": "4364f279a4e1ef354d28df2feef053732c18d32ae6b52b6d8e35fcf4246fa6bf",
+    "sdk/python/tests/test_l7_custom_port_e2e.py": "dbb806df28ef4ce59cccf9889b7e9e1dd878b01334a2bb58a7c63377ee40e628",
+    "sdk/python/tests/test_l7_custom_port_validation_e2e.py": "9bebdfb3fb4c744e6a2e1631f2afb893382bb9828f0c3cd96ecbd353a5a7226a",
+    "sdk/python/tests/test_policy.py": "5b9c17fb6e7a1df8e16b0271bc31cdea4fa4307a69d029f2038968f4aa4a1551",
+    "sdk/python/tests/test_sandbox.py": "f35e5aee9217bff95a28cc0d63afa1ce37fe7d771d961289d9065de0844ca105",
+    "sdk/python/tests/test_volume.py": "d26a9c0ffb4afb7d566a2f0c74564e518201ddeb571f3d437fda5901c8872545"
+  },
+  "control_plane_completion": "Exact lineage key flows SDK metadata -> CubeAPI annotation -> CubeMaster -> Cubelet -> Shim/VMM; request-scoped, never inherited from snapshots/templates.",
+  "overlay_export_note": "The patch and selected Cube files describe the same integration."
+}
